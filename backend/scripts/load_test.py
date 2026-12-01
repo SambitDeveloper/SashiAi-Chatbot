@@ -17,8 +17,8 @@ import time
 
 from app.data.memory_repository import MemoryResidentRepository
 from app.engine.service import QueryService
+from app.llm.qwen_translator import QwenTranslator
 from app.nlu.intent_router import SemanticIntentRouter
-from app.nlu.qwen_translator import QwenTranslator
 from app.nlu.topic_gate import TopicGate
 from scripts.benchmark import MODELS, ProcSampler, Settings_
 from tests.data.gold_questions import GOLD

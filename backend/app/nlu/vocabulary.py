@@ -10,14 +10,14 @@ Everything here is driven by values loaded from the database:
 import re
 from dataclasses import dataclass, field
 from functools import lru_cache
-from pathlib import Path
 
 import yaml
 from rapidfuzz import fuzz
 
 from app.data.repository import Vocabulary
-from app.data.schema_config import is_missing
-from app.models.plan import CARE_TYPES, STATUSES
+from app.schema import INTENT_ROUTES_FILE
+from app.schema.plan import CARE_TYPES, STATUSES
+from app.schema.registry import is_missing
 
 # Staff titles/credentials are stripped when comparing caregiver names (data normalisation).
 _TITLE_WORDS = {
@@ -101,10 +101,10 @@ _STAFF_TITLES = {"dr", "doctor", "nurse", "rn", "lpn", "cna", "aide", "coordinat
 
 @lru_cache
 def _app_words() -> frozenset[str]:
-    """Every word of the assistant's own wording (app/data/intent_routes.yaml: route utterances, filler, field and
+    """Every word of the assistant's own wording (app/schema/intent_routes.yaml: route utterances, filler, field and
     attribute words — generic language only, never a person's name) plus statuses and care types. A lowercase word
     from this set is the question's wording, never a staff name ("will", "active", "status")."""
-    path = Path(__file__).resolve().parents[1] / "data" / "intent_routes.yaml"
+    path = INTENT_ROUTES_FILE
     words: set[str] = set()
 
     def walk(node) -> None:
@@ -131,7 +131,7 @@ _NAME_SLOT_BEFORE = {"is", "was", "about", "does", "did", "named", "called", "by
 def _has_family_word(words: list[str]) -> bool:
     """Family vocabulary (resident_schema.yaml cue words: family, daughter, kin, ...) is the question's wording: a window
     containing one is never a family member's name, whatever a record happens to be called ("Family Member")."""
-    from app.data.relations import family_relation  # local: vocabulary is imported by the data layer's users
+    from app.domain.relations import family_relation  # local: vocabulary is imported by the data layer's users
 
     rel = family_relation()
     return rel is not None and any(rel.is_family_word(w) for w in words)
@@ -251,7 +251,7 @@ class EntityIndex:
                 tokens, "".join(tokens), str(m.get("rel") or ""), str(m.get("relation") or ""),
             ))  # fmt: skip
         self.family_relations = list(getattr(vocab, "family_relations", []) or [])
-        # every staff member who is a person (staffs; app/data/staff.py), assigned or not, any status: staff questions
+        # every staff member who is a person (staffs; app/domain/staff.py), assigned or not, any status: staff questions
         # ("Priya Raman's residents", "Dr. Hart's phone") name staff the caregiver list may not have
         self._staff: list[_IndexedCaregiver] = []
         self._staff_rows: list[dict] = []  # parallel to _staff: designation and status, for "who is <name>" answers
@@ -292,7 +292,7 @@ class EntityIndex:
         the model — decides who is meant."""
         if not self._staff:
             return
-        from app.data.staff import staff_config  # local: the data layer imports this module
+        from app.domain.staff import staff_config  # local: the data layer imports this module
 
         cfg = staff_config()
         text = result.text

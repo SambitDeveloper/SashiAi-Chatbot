@@ -5,7 +5,6 @@ from datetime import date
 from itertools import product
 
 from app.auth.guard import check_plan as authorize_plan
-from app.data.relations import FAMILY_SELECTORS
 from app.data.repository import (
     FIELD_MAP,
     MISSING_GROUP,
@@ -23,10 +22,11 @@ from app.data.repository import (
     row_matches,
     row_sort,
 )
-from app.data.schema_config import collection_of, output_fields
-from app.data.staff import staff_matches
-from app.engine.caller import current_caller
-from app.models.plan import STAFF_FIELD_MAP, Filters, QueryPlan
+from app.domain.caller import current_caller
+from app.domain.relations import FAMILY_SELECTORS
+from app.domain.staff import staff_matches
+from app.schema.plan import STAFF_FIELD_MAP, Filters, QueryPlan
+from app.schema.registry import collection_of, output_fields
 
 # staff filters that, on a ONE-resident lookup showing the care team, select which staff members are shown
 STAFF_SELECTORS = ("staff_role", "staff_designation")
@@ -68,7 +68,7 @@ async def execute(plan: QueryPlan, repo: ResidentRepository) -> ExecutionData:
     if not plan.is_data_query:
         return ExecutionData(total=0)
     # C (app/auth/guard.py): every plan — fast path, template, follow-up, model — needs only what the caller may read;
-    # raises AccessDenied. The rows themselves are limited by the request's row scope (app/data/scope.py).
+    # raises AccessDenied. The rows themselves are limited by the request's row scope (app/domain/scope.py).
     authorize_plan(plan)
     if plan.entity not in (None, "resident", "staff"):  # a registry collection: its reader picks the caller's source
         return await _execute_collection(plan, repo)
@@ -218,7 +218,7 @@ async def _execute_collection(plan: QueryPlan, repo: ResidentRepository) -> Exec
 
 
 async def _execute_staff(plan: QueryPlan, repo: ResidentRepository) -> ExecutionData:
-    """A staff plan (app/data/staff.py): the same actions over the staff view. Without a staff_status condition only
+    """A staff plan (app/domain/staff.py): the same actions over the staff view. Without a staff_status condition only
     active staff are counted and listed; a lookup by name shows the person whatever their status."""
     total = await repo.staff_total()
     f = plan.filters

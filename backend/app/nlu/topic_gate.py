@@ -17,8 +17,8 @@ from typing import Protocol
 
 import numpy as np
 
-from app.data.schema_config import collection_examples
 from app.nlu.topic_examples import OFF_TOPIC, RESIDENT
+from app.schema.registry import collection_examples
 
 log = logging.getLogger(__name__)
 

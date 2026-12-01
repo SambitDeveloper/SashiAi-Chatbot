@@ -9,8 +9,8 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from app.auth.policy import AccessPolicy, access_policy, norm_module
-from app.data.scope import Assignment
-from app.engine.caller import CallerContext
+from app.domain.caller import CallerContext
+from app.domain.scope import Assignment
 
 Kind = Literal["system", "admin", "staff"]
 

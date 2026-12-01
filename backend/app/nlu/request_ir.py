@@ -6,14 +6,14 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from app.data.schema_config import entities, field_spec, registry_fields
-from app.models.plan import (
+from app.nlu import placeholders as ph
+from app.schema.plan import (
     ALL_TEXT_MATCH_FIELDS,
     TEXT_MATCH_FIELDS,
     QueryPlan,
     canonical_field,
 )
-from app.nlu import placeholders as ph
+from app.schema.registry import entities, field_spec, registry_fields
 
 Action = Literal["count", "list", "breakdown", "aggregate", "lookup", "clarify", "unsupported", "help"]
 PredicateOperator = Literal[
@@ -23,7 +23,7 @@ NodeStatus = Literal["supported", "ambiguous", "unsupported", "unresolved"]
 Scalar = str | int | float  # float: measured numbers (a ride's price, distance)
 
 # Which fields an interpretation may use, from the collection registry (resident_schema.yaml `collections`). The
-# prompt (nlu/prompt.py) and the output schema are generated from these, so what the model is told can never drift
+# prompt (llm/prompt.py) and the output schema are generated from these, so what the model is told can never drift
 # from what this compiler accepts.
 SET_FIELDS: tuple[str, ...] = registry_fields(kinds=("value", "text"), filter=True)  # incl. family / staff relations
 DATE_FIELDS: tuple[str, ...] = registry_fields(kinds=("date",))
@@ -36,7 +36,7 @@ GROUP_FIELDS: tuple[str, ...] = registry_fields(group=True)
 SORT_FIELDS: tuple[str, ...] = registry_fields(sort=True)
 ATTRIBUTES: tuple[str, ...] = registry_fields(show=True)
 SET_OPERATORS: tuple[str, ...] = ("eq", "ne", "in", "not_in", "missing", "present")
-TEXT_OPERATORS: tuple[str, ...] = ("starts_with", "contains")  # only on TEXT_MATCH_FIELDS (app/models/plan.py)
+TEXT_OPERATORS: tuple[str, ...] = ("starts_with", "contains")  # only on TEXT_MATCH_FIELDS (app/schema/plan.py)
 RANGE_OPERATORS: tuple[str, ...] = ("gt", "gte", "lt", "lte", "between", "missing", "present")
 COUNT_OPERATORS: tuple[str, ...] = ("eq", "gt", "gte", "lt", "lte", "between")  # a count is always recorded
 assert set(PredicateOperator.__args__) == {*SET_OPERATORS, *TEXT_OPERATORS, *RANGE_OPERATORS}  # type: ignore[attr-defined]

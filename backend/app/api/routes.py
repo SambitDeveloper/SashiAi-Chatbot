@@ -11,11 +11,11 @@ from slowapi.util import get_remote_address
 from app.auth.guard import AccessDenied
 from app.auth.identity import AuthError, principal_from_caller
 from app.auth.principal import SYSTEM, Principal
-from app.config import Settings
+from app.core.config import Settings
 from app.data.repository import list_view
 from app.data.snf_mcp_repository import use_credentials
 from app.engine.service import QueryService
-from app.models.plan import Filters, Sort
+from app.schema.plan import Filters, Sort
 
 limiter = Limiter(key_func=get_remote_address)
 log = logging.getLogger(__name__)
@@ -152,7 +152,7 @@ async def residents(
 
 
 def _rate_limit() -> str:
-    from app.config import get_settings
+    from app.core.config import get_settings
 
     s = get_settings()
     return f"{s.rate_limit_per_minute}/minute;{s.rate_limit_per_day}/day"

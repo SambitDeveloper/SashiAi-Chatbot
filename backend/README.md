@@ -17,6 +17,30 @@ question → mask resident names → plan cache?
          → snf_mcp MCP tool (read-only) → deterministic answer template + "Interpreted as" chips
 ```
 
+## Code layout
+
+```
+app/
+  main.py          FastAPI app factory: wires the parts below together (uvicorn app.main:app)
+  bootstrap.py     builds the data source, model client, topic gate, intent router and plan cache from Settings
+  core/            config.py (environment settings), logging_setup.py (JSON logs, no PII), stores.py (TTL cache)
+  api/             routes.py (endpoints), middleware.py, errors.py (error responses), frontend.py (serves dist/)
+  schema/          the collection registry and the plan contract derived from it
+                   resident_schema.yaml + registry.py, plan.py (QueryPlan), intent_routes.yaml (language config)
+  domain/          rules shared by every layer: relations (family), staff, text matching, row scope, caller
+  auth/            who is asking and what they may read: principal, policy (access_policy.yaml), gate, guard
+  data/            repositories: snf_mcp (the only production source; staff_tools.yaml), resident view, in-memory
+  nlu/             rule-based language understanding, no model: masking, grammar, fast path, RequestIR compiler
+  llm/             model clients (local Qwen, Bedrock), the translator contract and the prompt
+  engine/          the question pipeline (steps 01-19, engine/steps.py)
+                   service.py (QueryService) + planning, model_input, fast_answers, results, turn, messages
+                   resolver, grounding, executor, responder, describe, people, semantic_cache, phraser
+```
+
+Layers, lowest first; a package imports only from packages before it (no cycles):
+`core`, `schema`, `domain`, `auth`, `data`, `nlu`, `llm`, `engine`, `api`, then `bootstrap` and `main`. Tests mirror these folders (`tests/<package>/`), with end-to-end and golden-snapshot checks in
+`tests/regression/` and fixtures in `tests/data/`.
+
 ## Run locally
 
 Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
@@ -64,7 +88,7 @@ One token user answers for everyone who chats; a Cognito access token expires af
 
 ## Direct answers (semantic router → snf_mcp tools, no language model)
 
-`app/data/intent_routes.yaml` defines each kind of question (route) with example questions and `metadata`
+`app/schema/intent_routes.yaml` defines each kind of question (route) with example questions and `metadata`
 (action, allowed fields, grouping/sort). A question is answered directly — 0 tokens — only when the router is
 confident (`min_confidence`, `min_margin`), it contains no digits or blocker words (dates, negation, comparisons,
 follow-ups), every word is explained, and every value found (status, care type, gender, wing, caregiver, resident)
@@ -85,7 +109,7 @@ Tune by editing the YAML — no code changes. Direct plans go through the same g
 
 Select the previous model: `LLM_MODEL_FILE=qwen2.5-0.5b-instruct-q4_k_m.gguf LLM_CACHE_TYPE=f16` for the server and
 `LLM_MODEL_NAME=qwen2.5-0.5b-instruct-q4_k_m` for the API. Runtime: llama.cpp `llama-server` b12017 (CPU,
-`llama-b12017-bin-ubuntu-x64.tar.gz`, SHA-256 `16fe348b…69a5`). Client: `app/nlu/qwen_translator.py` (OpenAI-compatible
+`llama-b12017-bin-ubuntu-x64.tar.gz`, SHA-256 `16fe348b…69a5`). Client: `app/llm/qwen_translator.py` (OpenAI-compatible
 `/v1/chat/completions`, JSON-Schema → GBNF constrained output, temperature 0, `cache_prompt`). On startup the API warms
 every inference slot (a cold first inference measured >15 s, the request timeout).
 
@@ -114,7 +138,7 @@ bound to 127.0.0.1.
 ## AWS Bedrock model (Gemma 4 31B, `LLM_PROVIDER=bedrock`)
 
 `LLM_PROVIDER` picks the model client: `local` (default in code: Qwen on llama-server, above) or `bedrock`
-(`app/nlu/bedrock_translator.py`). Exactly one is used; **a Bedrock failure is never retried on Qwen** — it gets the
+(`app/llm/bedrock_translator.py`). Exactly one is used; **a Bedrock failure is never retried on Qwen** — it gets the
 normal "couldn't interpret that question" answer. The Qwen GGUF, `qwen_translator.py` and `run_llm_server.sh` are kept
 for switching back (`LLM_PROVIDER=local`, start llama-server, restart the API).
 
@@ -189,7 +213,7 @@ or extending the deterministic grammar; measure on a held-out question set, not 
 
 ```bash
 uv run pytest          # model calls are faked
-uv run ruff check app tests
+uv run ruff check app tests scripts
 ```
 
 ## Configuration (environment variables)
@@ -214,7 +238,7 @@ uv run ruff check app tests
 | `DATA_SOURCE` | `mcp` | `mcp` (our snf_mcp server); `memory` is test-only |
 | `SNF_MCP_URL` / `SNF_MCP_TIMEOUT_SECONDS` | `http://127.0.0.1:7100/mcp` / `30` | snf_mcp endpoint and per-call timeout |
 | `SNF_MCP_TOKEN` / `SNF_MCP_FACILITY_ID` | – | Cognito access token of a staff/admin user, and the facility (`x-facility-id`); both required |
-| `SEMANTIC_ROUTER_ENABLED` / `SEMANTIC_ROUTER_ROUTES_FILE` | `true` / `app/data/intent_routes.yaml` | Intent scoring and routes file |
+| `SEMANTIC_ROUTER_ENABLED` / `SEMANTIC_ROUTER_ROUTES_FILE` | `true` / `app/schema/intent_routes.yaml` | Intent scoring and routes file |
 | `DIRECT_ANSWERS_ENABLED` | `true` | Answer confident simple questions via snf_mcp tools without any model call |
 | `VOCAB_REFRESH_SECONDS` | `300` | How often names/wings/rooms are reloaded from the database |
 | `TOPIC_GATE_ENABLED` | `true` | Local topic check: a small embedding model on this server stops clearly off-topic questions before any planning |
@@ -305,7 +329,7 @@ similarity, candidates and per-reason rejections, and embedding/search/check tim
   (the `app` container serves the API and the React app; the `llm` container is internal only).
 - **Authentication:** `API_TOKEN` is a shared secret for service-to-service use. End-user authentication should come from
   the Care App's existing login/SSO in front of this service.
-- **MongoDB:** the mapping lives in `app/data/resident_schema.yaml`. Use a read-only database user. Useful indexes:
+- **MongoDB:** the mapping lives in `app/schema/resident_schema.yaml`. Use a read-only database user. Useful indexes:
   `residents {deletedAt: 1}`, `staffs {cName: 1}`, `facilities {facilityId: 1}`.
 - **Multiple replicas:** the plan cache, conversation memory and rate limiter are per process. Use Redis for shared state.
 - **Data handling:** no question text leaves the server: the model runs locally. Resident names are still masked before

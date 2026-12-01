@@ -20,14 +20,14 @@ from collections import Counter
 from itertools import product
 from pathlib import Path
 
-from app.config import Settings
+from app.core.config import Settings
 from app.data.memory_repository import MemoryResidentRepository
 from app.engine.executor import execute
 from app.engine.service import QueryService
-from app.models.plan import QueryPlan
+from app.llm.translator import TranslationRequest, TranslatorUnavailable
 from app.nlu.intent_router import SemanticIntentRouter
 from app.nlu.topic_gate import TopicGate
-from app.nlu.translator import TranslationRequest, TranslatorUnavailable
+from app.schema.plan import QueryPlan
 from tests.data.eval_50 import EVAL
 from tests.data.gold_questions import GOLD, TODAY
 from tests.data.paraphrases import PARA
@@ -527,7 +527,7 @@ async def run(
 
     translator = None
     if mode == "qwen":
-        from app.nlu.qwen_translator import QwenTranslator
+        from app.llm.qwen_translator import QwenTranslator
 
         translator = CountingTranslator(QwenTranslator(settings))
         assert await translator.health(), f"llama-server not ready at {settings.llm_server_url}"

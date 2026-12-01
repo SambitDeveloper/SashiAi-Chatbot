@@ -4,8 +4,8 @@ from collections.abc import Callable
 from datetime import date
 
 from app.data.repository import MISSING_GROUP
-from app.data.schema_config import collections, field_spec
-from app.models.plan import DateRange, Filters, QueryPlan
+from app.schema.plan import DateRange, Filters, QueryPlan
+from app.schema.registry import collections, field_spec
 
 
 def _labels(attr: str) -> dict[str, str]:
@@ -18,7 +18,7 @@ def _labels(attr: str) -> dict[str, str]:
     return out
 
 
-# All labels come from the collection registry (app/data/resident_schema.yaml `collections`).
+# All labels come from the collection registry (app/schema/resident_schema.yaml `collections`).
 STATUS_LABELS = field_spec("status").values
 CARE_TYPE_LABELS = field_spec("care_type").values
 GROUP_LABELS = _labels("group_label")

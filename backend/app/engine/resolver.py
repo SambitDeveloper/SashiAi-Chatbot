@@ -10,14 +10,14 @@ from dataclasses import dataclass
 
 from pydantic import ValidationError
 
-from app.data.relations import FAMILY_ATTRIBUTES, FAMILY_PLAN_FIELDS, family_relation
-from app.data.schema_config import collection_of, entities
-from app.data.staff import staff_config
-from app.engine.caller import current_caller
-from app.models.plan import QueryPlan, canonical_field
+from app.domain.caller import current_caller
+from app.domain.relations import FAMILY_ATTRIBUTES, FAMILY_PLAN_FIELDS, family_relation
+from app.domain.staff import staff_config
+from app.llm.prompt import conditions_to_filters
 from app.nlu import placeholders as ph
-from app.nlu.prompt import conditions_to_filters
 from app.nlu.vocabulary import EntityIndex, MaskResult, Resolution
+from app.schema.plan import QueryPlan, canonical_field
+from app.schema.registry import collection_of, entities
 
 
 @dataclass
@@ -189,7 +189,7 @@ def resolve_plan(raw: dict, index: EntityIndex, mask: MaskResult, question: str)
         if not fr:
             plan["filters"].pop("family_relation")
 
-    # ---------------------------------------------------------------- staff (app/data/staff.py)
+    # ---------------------------------------------------------------- staff (app/domain/staff.py)
     problem = _resolve_staff(plan, index, mask, question)
     if problem is not None:
         return problem

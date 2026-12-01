@@ -6,7 +6,7 @@
 #   C  plan policy      — app/auth/guard.py:  every plan (fast path, template, follow-up, model) → capabilities, checked
 #                         right before execution (app/engine/executor.py); a denial there after a model call is a
 #                         "gate miss" (logged, to be fixed here)
-#   D  row scope        — app/data/scope.py:  a staff member's residents only, inside every MongoDB pipeline
+#   D  row scope        — app/domain/scope.py:  a staff member's residents only, inside every MongoDB pipeline
 #
 # Product decisions still open at Gate 0 are settings below, each with the safe default proposed in the design.
 version: 1

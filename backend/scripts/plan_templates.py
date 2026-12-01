@@ -26,7 +26,7 @@ from datetime import UTC, datetime
 from pymongo import MongoClient
 from pymongo.operations import SearchIndexModel
 
-from app.config import get_settings
+from app.core.config import get_settings
 
 EMBEDDING_DIMENSIONS = 384  # BAAI/bge-small-en-v1.5 (verified: fastembed output length)
 

@@ -1,7 +1,7 @@
 """Simple questions about ONE named person, answered by the fast path (no model): "Who is Jone?", "What is Jone's
 designation?", "Is Jone active?", "Which facility does Jone belong to?", "What are Jone's assigned residents?".
 
-Pure grammar, configured in app/data/intent_routes.yaml (`direct.person_questions`) and `direct.lookup_attributes`:
+Pure grammar, configured in app/schema/intent_routes.yaml (`direct.person_questions`) and `direct.lookup_attributes`:
 every word of the question must be explained by a filler word, a kind word ("staff member"), an attribute phrase
 ("designation", "room number") or a check word ("active") — except ONE run of 1-4 words, which is the name. Anything
 else (a second name, a number, a condition, "how many …") is not such a question and the normal pipeline answers it.
