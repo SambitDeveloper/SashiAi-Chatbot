@@ -8,52 +8,34 @@ before anything touches the data store. Every number in an answer comes from the
 from datetime import date
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator, model_validator
 
-Status = Literal["active", "away", "inactive", "pending", "admitted", "discharged"]
-CareType = Literal["assisted_living", "memory_care", "independent_living", "skilled_nursing", "respite_care"]
-Gender = Literal["Female", "Male", "Other"]
-ResidentGroupField = Literal["status", "care_type", "facility", "gender", "primary_caregiver"]
-# Staff (staffs collection; app/data/staff.py). A plan is about residents (default) or about staff members (`entity`).
-# The staff_* fields describe a STAFF MEMBER: in a resident plan the resident's assigned staff (ANY of them), in a staff
-# plan the staff member itself; in a staff plan every other condition applies to the staff member's assigned residents.
-Entity = Literal["resident", "staff"]
-StaffStatus = Literal["active", "inactive"]
-StaffType = Literal["provider", "facility_staff", "external_user"]
-StaffGroupField = Literal["staff_role", "staff_designation", "staff_status", "staff_facility", "staff_type"]
-GroupField = Literal[
-    "status", "care_type", "facility", "gender", "primary_caregiver",
-    "staff_role", "staff_designation", "staff_status", "staff_facility", "staff_type",
-]  # fmt: skip
-SortField = Literal[
-    "admission_date", "created_date", "discharge_date", "age", "last_name", "family_count",
-    "staff_name", "staff_resident_count",
-]  # fmt: skip
-# Family relation (familymembers; app/data/relations.py): the kinds of contact and the access flags of ANY member.
-FamilyType = Literal["family", "emergency"]
-FamilyFlag = Literal["portal_access", "app_access", "health_access", "guarantor", "has_email", "has_phone"]
-Attribute = Literal[
-    "primary_caregiver",
-    "room_number",
-    "facility",
-    "admission_date",
-    "created_date",
-    "discharge_date",
-    "emergency_contact",
-    "resident_id",
-    "status",
-    "care_type",
-    "age",
-    "gender",
-    "family_members",  # names + relations; one resident's answer also shows phone and email
-    "family_count",
-    "family_relationship",  # how the selected family member(s) are related to ONE looked-up resident
-    "care_team",  # the resident's assigned staff, "Name (Designation)"; inactive staff marked
-    "primary_physician",  # residents.primaryPhysicianCName (distinct from assigned staff and from designations)
-    # a staff member's own facts (staff plans only)
-    "staff_designation", "staff_role", "staff_status", "staff_facility", "staff_type", "staff_resident_count",
-    "staff_email", "staff_phone", "staff_residents",  # one staff member's answer only
-]
+from app.data.schema_config import FILTER_KINDS, collection_of, collections, entities, field_spec, registry_fields
+
+
+def _literal(values):
+    return Literal[tuple(values)]  # type: ignore[valid-type]
+
+
+# Everything below is DERIVED from the collection registry (app/data/resident_schema.yaml `collections`): which entities
+# a plan can be about, which fields it may filter, group, sort and show, and the allowed values of fixed-value fields.
+# A plan is about residents (entity None, the default) or another registry collection (`entity`). The staff_* fields
+# describe a STAFF MEMBER: in a resident plan the resident's assigned staff (ANY of them), in a staff plan the staff
+# member itself; in a staff plan every other condition applies to the staff member's assigned residents
+# (`conditions_from`).
+Entity = _literal(entities())
+Status = _literal(field_spec("status").values)
+CareType = _literal(field_spec("care_type").values)
+Gender = _literal(field_spec("gender").values)
+StaffStatus = _literal(field_spec("staff_status", "staff").values)
+StaffType = _literal(field_spec("staff_type", "staff").values)
+FamilyType = _literal(field_spec("family_type").values)
+FamilyFlag = _literal(field_spec("family_flags").values)
+ResidentGroupField = _literal(registry_fields("resident", group=True))
+StaffGroupField = _literal(registry_fields("staff", group=True))
+GroupField = _literal(registry_fields(group=True))
+SortField = _literal(registry_fields(sort=True))
+Attribute = _literal(registry_fields(show=True))
 Action = Literal["count", "list", "breakdown", "aggregate", "lookup", "clarify", "unsupported", "help"]
 
 # "wing" was the earlier name of `facility` (the data has no wing: the field is the resident's facility). It is still
@@ -66,25 +48,20 @@ def canonical_field(name):
     return LEGACY_FIELD_NAMES.get(name, name) if isinstance(name, str) else name
 
 
-RESIDENT_GROUP_FIELDS: tuple[str, ...] = ResidentGroupField.__args__  # type: ignore[attr-defined]
-STAFF_GROUP_FIELDS: tuple[str, ...] = StaffGroupField.__args__  # type: ignore[attr-defined]
+RESIDENT_GROUP_FIELDS: tuple[str, ...] = registry_fields("resident", group=True)
+STAFF_GROUP_FIELDS: tuple[str, ...] = registry_fields("staff", group=True)
 # staff-member conditions; in a resident plan only staff_role / staff_designation / staff_count (ANY active assigned
 # staff) and staff_name (ANY assigned staff member)
-STAFF_ENTITY_SET_FIELDS = ("staff_role", "staff_designation", "staff_status", "staff_facility", "staff_type", "staff_name")
-STAFF_ONLY_FIELDS = ("staff_status", "staff_facility", "staff_type", "staff_resident_count")  # staff plans
+STAFF_ENTITY_SET_FIELDS = registry_fields("staff", kinds=("value", "text"))
+STAFF_ONLY_FIELDS = registry_fields("staff", kinds=FILTER_KINDS, own=True)  # staff plans
 # resident plans: the assigned staff ("residents without a case manager", "is Jone on X's care team?")
-STAFF_RELATION_FIELDS = ("staff_role", "staff_designation", "staff_count", "staff_name")
-STAFF_SORT_FIELDS = ("staff_name", "staff_resident_count")
-STAFF_ATTRIBUTES = ("staff_designation", "staff_role", "staff_status", "staff_facility", "staff_type",
-                    "staff_resident_count", "staff_email", "staff_phone", "staff_residents")  # fmt: skip
-STAFF_SINGLE_RECORD = ("staff_email", "staff_phone", "staff_residents")
-STAFF_RELATION_ATTRIBUTES = ("care_team", "primary_physician")
+STAFF_RELATION_FIELDS = registry_fields("resident", kinds=FILTER_KINDS, via="staff")
+STAFF_SORT_FIELDS = registry_fields("staff", sort=True)
+STAFF_ATTRIBUTES = registry_fields("staff", show=True)
+STAFF_SINGLE_RECORD = registry_fields("staff", show=True, single=True)
+STAFF_RELATION_ATTRIBUTES = registry_fields("resident", show=True, via="staff")
 # plan field → field of the staff view (app/data/staff.py)
-STAFF_FIELD_MAP = {
-    "staff_role": "role", "staff_designation": "designation", "staff_status": "status", "staff_facility": "facility",
-    "staff_type": "type", "staff_name": "name", "staff_resident_count": "residentCount", "staff_email": "email",
-    "staff_phone": "phone", "staff_residents": "residents",
-}  # fmt: skip
+STAFF_FIELD_MAP = {n: f.view for n, f in collection_of("staff").fields.items() if f.view}
 STATUSES: tuple[str, ...] = Status.__args__  # type: ignore[attr-defined]
 CARE_TYPES: tuple[str, ...] = CareType.__args__  # type: ignore[attr-defined]
 
@@ -95,9 +72,9 @@ class _Strict(BaseModel):
 
 # Text matching ("room starts with A", "facility contains Garden") is allowed on these free-text plan fields ONLY.
 # Fixed-vocabulary fields (status, care type, gender) are matched by exact value. Semantics: app/data/text_match.py.
-TEXT_MATCH_FIELDS: tuple[str, ...] = ("room_number", "facility", "primary_caregiver")
-STAFF_TEXT_MATCH_FIELDS: tuple[str, ...] = ("staff_designation", "staff_facility", "staff_name")  # same semantics
-ALL_TEXT_MATCH_FIELDS: tuple[str, ...] = (*TEXT_MATCH_FIELDS, *STAFF_TEXT_MATCH_FIELDS)
+TEXT_MATCH_FIELDS: tuple[str, ...] = registry_fields("resident", kinds=("text",), via=None)
+STAFF_TEXT_MATCH_FIELDS: tuple[str, ...] = registry_fields("staff", kinds=("text",))  # same semantics
+ALL_TEXT_MATCH_FIELDS: tuple[str, ...] = registry_fields(kinds=("text",))  # every free-text field of the registry
 TEXT_MATCH_MAX_CHARS = 60
 
 
@@ -197,6 +174,33 @@ class AgeRange(_Strict):
         return self.min is not None or self.max is not None
 
 
+class NumberRange(_Strict):
+    """A measured number other than age (a ride's price, distance ...): min/max inclusive, above/below strict ("more than
+    40" = above 40); `missing: true` adds "or not recorded"; `missing: false` alone means "recorded"."""
+
+    min: float | None = Field(default=None, ge=0)
+    max: float | None = Field(default=None, ge=0)
+    above: float | None = Field(default=None, ge=0)
+    below: float | None = Field(default=None, ge=0)
+    missing: bool | None = None
+
+    @model_validator(mode="after")
+    def _order(self):
+        if not self.has_range and self.missing is None:
+            raise ValueError("number range needs min, max, above, below or missing")
+        if self.has_range and self.missing is False:
+            raise ValueError("missing=false is implied by a number range; remove one of them")
+        low = max((v for v in (self.min, self.above) if v is not None), default=None)
+        high = min((v for v in (self.max, self.below) if v is not None), default=None)
+        if low is not None and high is not None and low > high:
+            raise ValueError("number range minimum is greater than its maximum")
+        return self
+
+    @property
+    def has_range(self) -> bool:
+        return any(v is not None for v in (self.min, self.max, self.above, self.below))
+
+
 class DateRange(_Strict):
     """start/end bound the date; `missing: true` adds "or no date recorded"; `missing: false` alone means "date recorded"."""
 
@@ -220,7 +224,16 @@ class DateRange(_Strict):
         return self.start is not None or self.end is not None
 
 
-class Filters(_Strict):
+def _filter_type(f):
+    """The condition model of one registry field kind."""
+    if f.kind == "value" and f.values:
+        return SetFilter[_literal(f.values)]
+    if f.kind == "number":
+        return AgeRange if f.whole_years else NumberRange
+    return {"value": SetFilter[str], "text": SetFilter[str], "date": DateRange, "count": CountRange}[f.kind]
+
+
+class _FilterRules(_Strict):
     @model_validator(mode="before")
     @classmethod
     def _legacy_names(cls, data):
@@ -233,41 +246,10 @@ class Filters(_Strict):
                     data[new] = data.pop(old)
         return data
 
-    status: SetFilter[Status] | None = None
-    care_type: SetFilter[CareType] | None = None
-    facility: SetFilter[str] | None = None  # the resident's facility (formerly "wing")
-    gender: SetFilter[Gender] | None = None
-    primary_caregiver: SetFilter[str] | None = None
-    room_number: SetFilter[str] | None = None
-    age: AgeRange | None = None
-    admission_date: DateRange | None = None
-    created_date: DateRange | None = None
-    discharge_date: DateRange | None = None
-    # family relation (familymembers): relations / kinds / access flags of ANY member, and the number of members
-    family_relation: SetFilter[str] | None = None
-    family_type: SetFilter[FamilyType] | None = None
-    family_flags: SetFilter[FamilyFlag] | None = None
-    family_count: CountRange | None = None
-    # specific family members, as familymembers record ids (resolved by the backend from family_N / person_N
-    # placeholders; a model never writes an id or a name here)
-    family_member: SetFilter[str] | None = None
-    # staff (app/data/staff.py). Roles are canonical role names (resolved from question words by the backend);
-    # designations are as recorded. Resident plan: ANY ACTIVE assigned staff member has it. Staff plan: the staff member.
-    staff_role: SetFilter[str] | None = None
-    staff_designation: SetFilter[str] | None = None
-    staff_count: CountRange | None = None  # resident plans: number of active assigned staff
-    # staff plans only
-    staff_status: SetFilter[StaffStatus] | None = None  # not given → active staff only
-    staff_facility: SetFilter[str] | None = None
-    staff_type: SetFilter[StaffType] | None = None
-    staff_name: SetFilter[str] | None = None  # staff names as recorded (resolved by the backend)
-    staff_resident_count: CountRange | None = None  # assigned residents (matching the plan's resident conditions)
-
     @model_validator(mode="after")
     def _text_match_fields(self):
-        for name in ("status", "care_type", "gender", "family_relation", "family_type", "family_flags", "family_member",
-                     "staff_role", "staff_status", "staff_type"):
-            sf = getattr(self, name)
+        for name in registry_fields(kinds=("value",)):  # fixed-vocabulary fields are matched by exact value only
+            sf = getattr(self, name, None)
             if sf is not None and sf.has_text_match:
                 raise ValueError(f"starts_with/contains apply only to {', '.join(TEXT_MATCH_FIELDS)}, not {name}")
         return self
@@ -280,9 +262,16 @@ class Filters(_Strict):
         return all(getattr(self, f) is None for f in type(self).model_fields)
 
 
+# Every filterable registry field, once, in registry order (a field shared through a relation is defined once).
+Filters = create_model(
+    "Filters", __base__=_FilterRules,
+    **{n: (_filter_type(field_spec(n)) | None, None) for n in registry_fields(kinds=FILTER_KINDS, filter=True)},
+)  # fmt: skip
+
+
 class Aggregate(_Strict):
-    op: Literal["avg", "min", "max"]
-    field: Literal["age"] = "age"
+    op: Literal["avg", "min", "max", "sum"]  # sum: measured numbers ("total cost")
+    field: _literal(registry_fields(kinds=("number",))) = registry_fields(kinds=("number",))[0]  # type: ignore[valid-type]
 
 
 class Sort(_Strict):
@@ -373,31 +362,35 @@ class QueryPlan(_Strict):
         return self._entity_requirements()
 
     def _entity_requirements(self):
-        """Which fields belong to which entity (see the staff_* comment at the top of this module)."""
+        """Every field the plan uses belongs to its entity's collection (the registry); conditions may also come from
+        the collection's `conditions_from` (then about the related records)."""
+        c = collection_of(self.entity)
+        entity = c.entity
         f, shown, groups = self.filters, self.output_fields, self.group_by or []
         sort = self.sort.field if self.sort else None
-        if self.entity == "staff":
-            wrong = [n for n in ("staff_count",) if getattr(f, n) is not None]
-            wrong += [a for a in shown if a not in STAFF_ATTRIBUTES]
-            wrong += [g for g in groups if g not in STAFF_GROUP_FIELDS]
-            wrong += [sort] if sort and sort not in STAFF_SORT_FIELDS else []
-            if wrong:
-                raise ValueError(f"not available for staff: {', '.join(dict.fromkeys(wrong))}")
-            if self.action == "aggregate":
-                raise ValueError("aggregate is not available for staff")
-            if self.lookup and self.lookup.residents:
-                raise ValueError("a staff lookup names staff (lookup.staff), not residents")
-            if self.action != "lookup" and set(shown) & set(STAFF_SINGLE_RECORD):
-                raise ValueError("staff_email, staff_phone and staff_residents are shown for one looked-up staff member only")
-        else:
-            wrong = [n for n in STAFF_ONLY_FIELDS if getattr(f, n) is not None]
-            wrong += [a for a in shown if a in STAFF_ATTRIBUTES]
-            wrong += [g for g in groups if g in STAFF_GROUP_FIELDS]
-            wrong += [sort] if sort in STAFF_SORT_FIELDS else []
-            if wrong:
-                raise ValueError(f"staff fields need entity staff: {', '.join(dict.fromkeys(wrong))}")
-            if self.lookup and self.lookup.staff:
-                raise ValueError("lookup.staff needs entity staff")
+        own = set(registry_fields(entity, kinds=FILTER_KINDS))
+        if c.conditions_from:  # e.g. staff: resident conditions, except the resident's own staff
+            related = next(x for x in collections().values() if x.name == c.conditions_from)
+            own |= {n for n, s in related.fields.items() if s.kind in FILTER_KINDS and s.via != entity}
+        used = [n for n in type(f).model_fields if getattr(f, n) is not None]
+        wrong = [n for n in used if n not in own]
+        wrong += [a for a in shown if a not in registry_fields(entity, show=True)]
+        wrong += [g for g in groups if g not in registry_fields(entity, group=True)]
+        wrong += [sort] if sort and sort not in registry_fields(entity, sort=True) else []
+        if wrong:
+            owner = next((x.entity for x in collections().values() if x.entity != entity and set(wrong) & set(x.fields)), None)
+            if entity == "resident" and owner:
+                raise ValueError(f"{owner} fields need entity {owner}: {', '.join(dict.fromkeys(wrong))}")
+            raise ValueError(f"not available for {entity}: {', '.join(dict.fromkeys(wrong))}")
+        if self.action == "aggregate" and not registry_fields(entity, kinds=("number",)):
+            raise ValueError(f"aggregate is not available for {entity}")
+        if self.lookup and self.lookup.residents and entity == "staff":
+            raise ValueError("a staff lookup names staff (lookup.staff), not residents")
+        if self.lookup and self.lookup.staff and entity != "staff":
+            raise ValueError("lookup.staff needs entity staff")
+        single = set(registry_fields(entity, show=True, single=True))
+        if c.reject_single and self.action != "lookup" and set(shown) & single:
+            raise ValueError(f"{', '.join(sorted(single))} are shown for one looked-up record only")
         return self
 
     @property

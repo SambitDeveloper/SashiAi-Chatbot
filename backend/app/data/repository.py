@@ -1,52 +1,50 @@
 """Storage abstraction. The engine only talks to this interface: the Care App's MongoDB (through the resident view in
 resident_schema.yaml) in every environment, and an in-memory list in tests."""
 
+import re
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from itertools import product
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from app.data import text_match
 from app.data.relations import FAMILY_VIEW_FIELDS
-from app.data.schema_config import identity_fields, is_missing, list_fields
+from app.data.schema_config import collection_of, identity_fields, is_missing, list_fields, registry_fields
 from app.data.staff import STAFF_RESIDENT_FIELDS
 from app.models.plan import Filters, GroupField, Sort
 
-# Plan field name → field name in the resident view (app/data/resident_schema.yaml `fields`)
+if TYPE_CHECKING:
+    from app.data.schema_config import CollectionSpec
+
+# Plan field name → field name in the resident view (app/data/resident_schema.yaml `fields`), from the registry
 FIELD_MAP: dict[str, str] = {
-    "status": "status",
-    "care_type": "careType",
-    "facility": "wing",  # plan field → view field (the view keeps the key "wing" for API compatibility)
-    "gender": "gender",
-    "primary_caregiver": "primaryCaregiver",
-    "room_number": "roomNumber",
-    "age": "age",
-    "admission_date": "admissionDate",
-    "created_date": "createdDate",
-    "discharge_date": "dischargeDate",
-    "last_name": "lastName",
-    # derived from the `family` relation (app/data/relations.py), present when a query uses them
-    "family_relation": "familyRelations",
-    "family_type": "familyTypes",
-    "family_flags": "familyFlags",
-    "family_count": "familyCount",
-    "family_members": "familyMembers",
-    "family_member": "familyIds",  # specific family members, by record id (resolved server side, never by name)
-    # derived from the `staff` relation (app/data/staff.py): the resident's ACTIVE assigned staff
-    "staff_role": "staffRoles",
-    "staff_designation": "staffDesignations",
-    "staff_count": "staffCount",
-    "staff_name": "staffNames",  # any assigned staff member (recorded names, resolved by the backend)
+    n: f.view for n, f in collection_of("resident").fields.items() if f.view and (f.kind != "show" or f.via == "family")
 }
 # the plan's set-valued fields, in the order both filter engines (matches / to_mongo_filter) apply them
-SET_FILTER_FIELDS = ("status", "care_type", "facility", "gender", "primary_caregiver", "room_number",
-                     "family_relation", "family_type", "family_flags", "family_member", "staff_role",
-                     "staff_designation", "staff_name")  # fmt: skip
+SET_FILTER_FIELDS = registry_fields("resident", kinds=("value", "text"), filter=True)
 
 Resident = dict[str, Any]
 
 
 class DataUnavailable(RuntimeError):
     """The data source has no tool for this data, or refused the call: the user is told it is not supported."""
+
+
+class SessionExpired(DataUnavailable):
+    """The data source rejected the user's access token (expired or invalid, HTTP 401): sign in again."""
+
+
+class SourceUnreachable(DataUnavailable):
+    """The data source could not be reached or failed (down, wrong URL, timeout, server error)."""
+
+
+class CallerRefused(DataUnavailable):
+    """The data source refused this user for this facility (HTTP 403, or its identity check said no). `reason` is the
+    data source's own message, safe to show."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
 
 
 class NotSupported(DataUnavailable):
@@ -249,3 +247,168 @@ def list_view(record: Resident) -> Resident:
         if key != "staffCount":
             out.pop(key, None)
     return out
+
+
+# ---------------------------------------------------------------------- registry collections read straight from the
+# Care App (beds, transport requests ...: resident_schema.yaml `collections` with a `source`). A row is a dict of plan
+# field → value: text and fixed values as text, dates as "YYYY-MM-DD" (the facility's day), shown instants as
+# "YYYY-MM-DD HH:MM", None when not recorded. Everything is driven by the registry; nothing is written per collection.
+def _path(doc: Any, path: str) -> Any:
+    for part in path.split("."):
+        if isinstance(doc, list):
+            doc = doc[0] if doc else None
+        doc = doc.get(part) if isinstance(doc, dict) else None
+    return doc
+
+
+def _instant(value: Any, tz) -> datetime | None:
+    raw = value.get("$date") if isinstance(value, dict) else value  # run_query returns relaxed Extended JSON
+    if isinstance(raw, datetime):
+        moment = raw if raw.tzinfo else raw.replace(tzinfo=UTC)
+    elif isinstance(raw, str) and len(raw) >= 10:
+        try:
+            moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if moment.tzinfo is None:  # a staff tool already gives the facility's local time
+            return moment.replace(tzinfo=tz)
+    else:
+        return None
+    return moment.astimezone(tz)
+
+
+def collection_row(spec: "CollectionSpec", doc: dict, tz, keys: dict[str, str] | None = None) -> dict[str, Any]:
+    """One record → a row of plan fields. `doc` is a Care App document (relations joined in under their names), or,
+    with `keys` (plan field → key; staff_tools.yaml), one row of a staff API tool."""
+    row: dict[str, Any] = {}
+    for name, f in spec.fields.items():
+        if f.many:  # several values: each related record (or list item) gives one
+            row[name] = _many(doc, f, keys.get(name) if keys is not None else None, keys is not None) or None
+            continue
+        if f.size and keys is None:  # how many items the list holds
+            items = _path(doc, f.paths[0]) if f.paths else None
+            row[name] = len(items) if isinstance(items, list) else None
+            continue
+        if keys is not None:
+            raw = doc.get(keys[name]) if name in keys else None
+        else:
+            parts = [_path(doc, p) for p in f.paths]
+            parts = [p for p in parts if p not in (None, "")]
+            raw = " ".join(str(p) for p in parts) if len(f.paths) > 1 else (parts[0] if parts else None)
+            if raw in (None, "") and f.fallback:
+                raw = _path(doc, f.fallback)
+        if f.map is not None and raw is not None:
+            raw = f.map.get(raw, raw)
+        if f.local_time:
+            moment = _instant(raw, tz)
+            raw = None if moment is None else moment.strftime("%Y-%m-%d" if f.kind == "date" else "%Y-%m-%d %H:%M")
+        elif f.kind == "date" and isinstance(raw, str):
+            raw = raw[:10]
+        row[name] = None if raw in (None, "", []) else raw if isinstance(raw, bool | int | float) and f.kind in (
+            "number", "count") else str(raw).strip() or None
+    as_of = spec.source.get("as_of")
+    if as_of and keys is None:
+        moment = _instant(_path(doc, as_of), tz)
+        row["_as_of"] = moment.strftime("%b %-d, %Y %H:%M") if moment else None
+    return row
+
+
+def _many(doc: dict, f, key: str | None, from_tool: bool) -> list[str]:
+    """The values of a `many` field: a staff tool's list, or one value per related record / list item (the parts of
+    `from` joined with spaces: a resident's first and last name)."""
+    if from_tool:
+        raw = doc.get(key) if key else None
+        return [str(v).strip() for v in raw or [] if str(v).strip()] if isinstance(raw, list) else []
+    root = f.paths[0].split(".")[0]
+    items = doc.get(root)
+    items = items if isinstance(items, list) else [items] if items is not None else []
+    out = []
+    for item in items:
+        if not isinstance(item, dict):  # a plain list of values
+            out.append(str(item).strip())
+            continue
+        parts = [_path(item, p.split(".", 1)[1]) if "." in p else None for p in f.paths]
+        out.append(" ".join(str(p).strip() for p in parts if p not in (None, "")))
+    return [v for v in out if v]
+
+
+def _set_ok(value: Any, cond, kind: str) -> bool:
+    """One condition on one row value; a list value (a `many` field) holds when ANY of its values does."""
+    values = [v for v in (value if isinstance(value, list) else [value]) if v is not None]
+    missing = not values
+
+    def norm(v):
+        return str(v).casefold() if kind == "text" else str(v)
+
+    if cond.missing is True and missing:
+        return True
+    if cond.missing is False and missing:
+        return False
+    if cond.include:
+        wanted = {norm(v) for v in cond.include}
+        if missing or not any(norm(v) in wanted for v in values):
+            return False
+    elif cond.missing is True:
+        return False
+    if cond.exclude and not missing:
+        unwanted = {norm(v) for v in cond.exclude}
+        if any(norm(v) in unwanted for v in values):
+            return False
+    for op, needles in (("starts_with", cond.starts_with), ("contains", cond.contains)):
+        if needles and (missing or not any(re.search(text_match.regex_source(op, n), str(v), re.IGNORECASE)
+                                           for n in needles for v in values)):  # fmt: skip
+            return False
+    return True
+
+
+def _range_ok(value: Any, cond, kind: str) -> bool:
+    if value is None:
+        return cond.missing is True
+    if cond.missing is True and not cond.has_range:
+        return False
+    if kind == "date":
+        day = str(value)[:10]
+        return (cond.start is None or day >= cond.start.isoformat()) and (cond.end is None or day <= cond.end.isoformat())
+    above, below = getattr(cond, "above", None), getattr(cond, "below", None)
+    return ((cond.min is None or value >= cond.min) and (cond.max is None or value <= cond.max)
+            and (above is None or value > above) and (below is None or value < below))  # fmt: skip
+
+
+def row_matches(row: dict, filters: Filters, spec: "CollectionSpec") -> bool:
+    """Does one row satisfy every condition of the plan (registry kinds decide how each is compared)?"""
+    for name, f in spec.fields.items():
+        cond = getattr(filters, name, None)
+        if cond is None:
+            continue
+        ok = _set_ok(row.get(name), cond, f.kind) if f.kind in ("value", "text") else _range_ok(row.get(name), cond, f.kind)
+        if not ok:
+            return False
+    return True
+
+
+def row_keys(row: dict, group_by: list[str]) -> list[tuple[str, ...]]:
+    """The groups one row belongs to: one per value combination (a conference with two residents is in both)."""
+    per_field = []
+    for g in group_by:
+        v = row.get(g)
+        vals = [str(x) for x in v] if isinstance(v, list) and v else [MISSING_GROUP] if v in (None, []) else [str(v)]
+        per_field.append(list(dict.fromkeys(vals)))
+    return list(product(*per_field))
+
+
+def row_groups(rows: list[dict], group_by: list[str]) -> list[GroupRow]:
+    """Counts per value combination, largest first (then by value); a missing value is its own group."""
+    counts: dict[tuple[str, ...], int] = {}
+    for r in rows:
+        for key in row_keys(r, group_by):
+            counts[key] = counts.get(key, 0) + 1
+    return [GroupRow(k, n) for k, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+
+
+def row_sort(rows: list[dict], sort: Sort | None) -> list[dict]:
+    """Rows by the plan's sort field (missing values last), else in their natural order."""
+    if sort is None:
+        return rows
+    present = [r for r in rows if r.get(sort.field) is not None]
+    present.sort(key=lambda r: r[sort.field], reverse=sort.direction == "desc")
+    return present + [r for r in rows if r.get(sort.field) is None]

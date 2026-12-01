@@ -75,6 +75,31 @@ capabilities:
     # OPEN DECISION (staff directory): other staff members need the Staff module
     modules: [Staff]
     base_of: staff
+  transport:
+    label: Transport requests
+    # residents' rides (registry collection transportationrequests): the app's Transport section, transport-requests
+    modules: [Transport, transport-requests]
+    base_of: ride
+  care_conferences:
+    label: Care conferences
+    # the app's Schedule Care Conference page (registry collection careConferences)
+    modules: [schedule-care-conference]
+    base_of: conference
+  conversations:
+    label: Messages
+    # the app's Messages page (registry collections conversations and messages)
+    modules: [Messages]
+    base_of: chat
+  messages:
+    label: Messages
+    modules: [Messages]
+    base_of: message
+  beds:
+    label: Beds
+    # the Care App has no beds permission: no module needed; staff have no beds tool, so their bed questions are
+    # "not supported" (staff_tools.yaml has no beds entry)
+    modules: []
+    base_of: bed
   staff_permissions:
     label: staff app permissions
     modules: [Access Management]

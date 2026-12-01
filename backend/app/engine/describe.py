@@ -4,83 +4,41 @@ from collections.abc import Callable
 from datetime import date
 
 from app.data.repository import MISSING_GROUP
+from app.data.schema_config import collections, field_spec
 from app.models.plan import DateRange, Filters, QueryPlan
 
-STATUS_LABELS = {
-    "active": "Active",
-    "away": "Away",
-    "inactive": "Inactive",
-    "pending": "Pending Intake",
-    "admitted": "Recently Admitted",
-    "discharged": "Discharged",
-}
-CARE_TYPE_LABELS = {
-    "assisted_living": "Assisted Living",
-    "memory_care": "Memory Care",
-    "independent_living": "Independent Living",
-    "skilled_nursing": "Skilled Nursing",
-    "respite_care": "Respite Care",
-}
-GROUP_LABELS = {
-    "status": "Status",
-    "care_type": "Care Type",
-    "facility": "Facility",
-    "gender": "Gender",
-    "primary_caregiver": "Caregiver",
-    "staff_role": "Role",
-    "staff_designation": "Designation",
-    "staff_status": "Staff Status",
-    "staff_facility": "Facility",
-    "staff_type": "Staff Type",
-}
-ATTRIBUTE_LABELS = {
-    "primary_caregiver": "Primary Caregiver",
-    "room_number": "Room",
-    "facility": "Facility",
-    "admission_date": "Admission Date",
-    "created_date": "Registration Date",
-    "discharge_date": "Discharge Date",
-    "emergency_contact": "Emergency Contact",
-    "resident_id": "Resident ID",
-    "status": "Status",
-    "care_type": "Care Type",
-    "age": "Age",
-    "gender": "Gender",
-    "family_members": "Family Members",
-    "family_count": "Number of Family Members",
-    "care_team": "Care Team",
-    "primary_physician": "Primary Physician",
-    "staff_designation": "Designation",
-    "staff_role": "Role",
-    "staff_status": "Status",
-    "staff_facility": "Facility",
-    "staff_type": "Staff Type",
-    "staff_resident_count": "Assigned Residents",
-    "staff_email": "Email",
-    "staff_phone": "Phone",
-    "staff_residents": "Assigned Residents",
-    "staff_name": "Name",
-}
-STAFF_TYPE_LABELS = {"provider": "Provider", "facility_staff": "Facility Staff", "external_user": "External User"}
-FAMILY_FLAG_LABELS = {"portal_access": "portal access", "app_access": "app access", "health_access": "health access",
-                      "guarantor": "guarantor", "has_email": "an email on file", "has_phone": "a phone number on file"}  # fmt: skip
-_SET_FIELDS = [
-    ("status", "Status"),
-    ("care_type", "Care Type"),
-    ("facility", "Facility"),
-    ("gender", "Gender"),
-    ("primary_caregiver", "Caregiver"),
-    ("room_number", "Room"),
-    ("family_relation", "Family"),
-    ("family_type", "Family contact"),
-    ("family_flags", "Family with"),
-    ("staff_role", "Staff role"),
-    ("staff_designation", "Staff designation"),
-    ("staff_status", "Staff status"),
-    ("staff_facility", "Staff facility"),
-    ("staff_type", "Staff type"),
-    ("staff_name", "Staff member"),
-]
+
+def _labels(attr: str) -> dict[str, str]:
+    """Plan field → its label of one kind (label / group_label / show_label), first definition in registry order."""
+    out: dict[str, str] = {}
+    for c in collections().values():
+        for f in c.fields.values():
+            if getattr(f, attr):
+                out.setdefault(f.name, getattr(f, attr))
+    return out
+
+
+# All labels come from the collection registry (app/data/resident_schema.yaml `collections`).
+STATUS_LABELS = field_spec("status").values
+CARE_TYPE_LABELS = field_spec("care_type").values
+GROUP_LABELS = _labels("group_label")
+ATTRIBUTE_LABELS = _labels("show_label")
+STAFF_TYPE_LABELS = field_spec("staff_type", "staff").values
+FAMILY_FLAG_LABELS = field_spec("family_flags").values
+_SET_FIELDS = [(n, label) for n, label in _labels("label").items() if field_spec(n).kind in ("value", "text")]
+_DATE_CHIPS = [(n, label) for n, label in _labels("label").items() if field_spec(n).kind == "date"]
+# measured numbers other than age (a ride's price, distance ...): their condition chips
+_NUMBER_CHIPS = [(n, label) for n, label in _labels("label").items()
+                 if field_spec(n).kind == "number" and not field_spec(n).whole_years]  # fmt: skip
+
+
+def _number_chip(name: str, label: str, r) -> str:
+    unit = f" {field_spec(name).unit}" if field_spec(name).unit else ""
+    if not r.has_range:
+        return f"{label}: {'not recorded' if r.missing else 'recorded'}"
+    words = [f"{w} {v:g}{unit}" for w, v in (("at least", r.min), ("more than", r.above), ("at most", r.max),
+                                             ("less than", r.below)) if v is not None]  # fmt: skip
+    return f"{label}: {' and '.join(words)}" + (" or not recorded" if r.missing else "")
 
 
 def role_label(value: str) -> str:
@@ -105,7 +63,8 @@ def label_value(field_name: str, value: str) -> str:
         return value.title()
     if field_name == "staff_type":
         return STAFF_TYPE_LABELS.get(value, value)
-    return value
+    spec = field_spec(field_name)
+    return (spec.values or {}).get(value, value) if spec else value
 
 
 def _count_chip(label: str, lo: int | None, hi: int | None, none_text: str) -> str:
@@ -171,7 +130,11 @@ def describe_filters(f: Filters) -> list[str]:
                 f"Age: {lo}+" if lo is not None else f"Age: {hi} or younger"
             )
             chips.append(text + (" or not recorded" if f.age.missing else ""))
-    for field_name, label in (("admission_date", "Admitted"), ("created_date", "Registered"), ("discharge_date", "Discharged")):
+    for field_name, label in _NUMBER_CHIPS:
+        r = getattr(f, field_name, None)
+        if r is not None:
+            chips.append(_number_chip(field_name, label, r))
+    for field_name, label in _DATE_CHIPS:
         r = getattr(f, field_name)
         if r is None:
             continue
@@ -196,9 +159,10 @@ def describe_plan(plan: QueryPlan, name_of: Callable[[str], str]) -> list[str]:
             if plan.output_fields:
                 chips.append("Show: " + ", ".join(ATTRIBUTE_LABELS.get(a, a) for a in plan.output_fields))
         case "aggregate":
-            op = {"avg": "Average", "max": "Highest", "min": "Lowest"}[plan.aggregate.op]
+            op = {"avg": "Average", "max": "Highest", "min": "Lowest", "sum": "Total"}[plan.aggregate.op]
+            what = (field_spec(plan.aggregate.field).label or plan.aggregate.field).lower()  # age, price, distance ...
             chips.append(
-                f"{op} age" + (" by " + " × ".join(GROUP_LABELS[g] for g in plan.group_by) if plan.group_by else "")
+                f"{op} {what}" + (" by " + " × ".join(GROUP_LABELS[g] for g in plan.group_by) if plan.group_by else "")
             )
         case "lookup":
             chips.extend(f"Resident: {name_of(i)} ({i})" for i in plan.lookup.residents)

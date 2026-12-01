@@ -29,6 +29,48 @@ staff:
   tool: find_staff                    # GET /api/staff: active staff the caller may see, one call per designation
   fields: [staff_role, staff_designation, staff_name, staff_status]
 
+# Registry collections read straight from the Care App (resident_schema.yaml `collections` with a `source`): for
+# staff, the API tool, its fixed arguments, the key of its rows, and which tool key holds each plan field. Days:
+# range_args (one call for the plan's date range, at most max_days) or day_arg (one call per day, at most max_days);
+# without days the tool returns `without_days` records only and the answer says "Only <records> <without_days> are
+# included". A collection without an entry here is "not supported" for staff (beds).
+transportationrequests:
+  tool: list_transport_requests       # GET /api/resident-transportation/facility/list, as the user
+  args: {status: [Pending, Approved, Arrived, Started, Completed, Rejected, Cancelled]}
+  rows: rides
+  day_arg: date
+  max_days: 7
+  without_days: from now on
+  # no ride_price: snf_mcp never returns ride prices (its README), so price questions are "not supported" for staff
+  fields: {ride_status: status, ride_destination: destination_type, ride_address: address, ride_date: appointment_time,
+           ride_pickup: pickup_time, ride_round_trip: round_trip, ride_resident: resident, ride_room: unit,
+           ride_driver: driver, ride_distance: distance, ride_travel_time: travel_time,
+           ride_complimentary: complimentary}
+
+careConferences:
+  # GET /api/care-conference as the user: the backend shows staff every conference of the facility (snf_mcp opened
+  # list_care_conferences to staff). Only staff whose schedule-care-conference permission is allowed and isRead ask.
+  tool: list_care_conferences
+  rows: conferences
+  range_args: {start: start_date, end: end_date}
+  max_days: 92
+  without_days: in the next 7 days
+  fields: {conference_status: status, conference_date: date, conference_time: start_time,
+           conference_duration: duration_minutes, conference_type: meeting_type, conference_where: where,
+           conference_location: location, conference_resident: resident_names, conference_family: family,
+           conference_care_team: care_team, conference_host: host}
+
+conversations:
+  # GET /api/chat/conversations as the user: ONLY their own conversations (the backend has no facility-wide chat
+  # route). Never what was said. Only staff whose Messages permission is allowed and isRead ask.
+  tool: list_my_conversations
+  rows: conversations
+  covers: you take part in
+  fields: {chat_type: type, chat_group: group_name, chat_resident: resident_names, chat_staff: staff_names,
+           chat_members: participant_count, chat_last_message: last_message_at, chat_last_status: last_message_status,
+           chat_unread: unread_count}
+# messages: no staff tool (their messages would need one call per conversation): "not supported" for staff
+
 # Values a staff question may name even when none of the caller's residents has them (no data needed), so the question
 # is understood (and then answered, or refused by only_values) instead of silently losing its condition.
 values:

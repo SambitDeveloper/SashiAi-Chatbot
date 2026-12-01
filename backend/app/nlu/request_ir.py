@@ -6,13 +6,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from app.data.schema_config import entities, field_spec, registry_fields
 from app.models.plan import (
     ALL_TEXT_MATCH_FIELDS,
-    STAFF_ATTRIBUTES,
-    STAFF_ENTITY_SET_FIELDS,
-    STAFF_GROUP_FIELDS,
-    STAFF_RELATION_ATTRIBUTES,
-    STAFF_SORT_FIELDS,
     TEXT_MATCH_FIELDS,
     QueryPlan,
     canonical_field,
@@ -24,30 +20,21 @@ PredicateOperator = Literal[
     "eq", "ne", "in", "not_in", "gt", "gte", "lt", "lte", "between", "missing", "present", "starts_with", "contains"
 ]
 NodeStatus = Literal["supported", "ambiguous", "unsupported", "unresolved"]
-Scalar = str | int
+Scalar = str | int | float  # float: measured numbers (a ride's price, distance)
 
-# The ONE source of which fields and operators an interpretation may use. The prompt (nlu/prompt.py) and the output
-# schema are generated from these, so what the model is told can never drift from what this compiler accepts.
-SET_FIELDS: tuple[str, ...] = (
-    "status", "care_type", "facility", "gender", "primary_caregiver", "room_number",
-    "family_relation", "family_type", "family_flags",  # family relation (app/data/relations.py): ANY member
-    "family_member",  # a specific family member: a family_N / person_N placeholder, resolved by the backend
-    *STAFF_ENTITY_SET_FIELDS,  # staff (app/data/staff.py): role, designation, status, facility, type, name
-)  # fmt: skip
-DATE_FIELDS: tuple[str, ...] = ("admission_date", "created_date", "discharge_date")
+# Which fields an interpretation may use, from the collection registry (resident_schema.yaml `collections`). The
+# prompt (nlu/prompt.py) and the output schema are generated from these, so what the model is told can never drift
+# from what this compiler accepts.
+SET_FIELDS: tuple[str, ...] = registry_fields(kinds=("value", "text"), filter=True)  # incl. family / staff relations
+DATE_FIELDS: tuple[str, ...] = registry_fields(kinds=("date",))
 # number of related records (always known, 0 = none): family members / active assigned staff of a resident, and the
 # assigned residents of a staff member
-COUNT_FIELDS: tuple[str, ...] = ("family_count", "staff_count", "staff_resident_count")
-RANGE_FIELDS: tuple[str, ...] = ("age", *DATE_FIELDS, *COUNT_FIELDS)
+COUNT_FIELDS: tuple[str, ...] = registry_fields(kinds=("count",))
+RANGE_FIELDS: tuple[str, ...] = (*registry_fields(kinds=("number",)), *DATE_FIELDS, *COUNT_FIELDS)
 CONDITION_FIELDS: tuple[str, ...] = (*SET_FIELDS, *RANGE_FIELDS)
-GROUP_FIELDS: tuple[str, ...] = ("status", "care_type", "facility", "gender", "primary_caregiver", *STAFF_GROUP_FIELDS)
-SORT_FIELDS: tuple[str, ...] = ("admission_date", "created_date", "discharge_date", "age", "last_name", "family_count",
-                                *STAFF_SORT_FIELDS)  # fmt: skip
-ATTRIBUTES: tuple[str, ...] = (
-    "primary_caregiver", "room_number", "facility", "admission_date", "created_date", "discharge_date",
-    "emergency_contact", "resident_id", "status", "care_type", "age", "gender", "family_members", "family_count",
-    "family_relationship", *STAFF_RELATION_ATTRIBUTES, *STAFF_ATTRIBUTES,
-)  # fmt: skip
+GROUP_FIELDS: tuple[str, ...] = registry_fields(group=True)
+SORT_FIELDS: tuple[str, ...] = registry_fields(sort=True)
+ATTRIBUTES: tuple[str, ...] = registry_fields(show=True)
 SET_OPERATORS: tuple[str, ...] = ("eq", "ne", "in", "not_in", "missing", "present")
 TEXT_OPERATORS: tuple[str, ...] = ("starts_with", "contains")  # only on TEXT_MATCH_FIELDS (app/models/plan.py)
 RANGE_OPERATORS: tuple[str, ...] = ("gt", "gte", "lt", "lte", "between", "missing", "present")
@@ -159,7 +146,7 @@ class IRField(_Strict):
 
 
 class IRAggregate(_Strict):
-    op: Literal["avg", "min", "max"]
+    op: Literal["avg", "min", "max", "sum"]
     field: str = "age"
     status: NodeStatus
     evidence: str = Field(min_length=1, max_length=300)
@@ -199,7 +186,7 @@ class IRDiagnostic(_Strict):
 
 class RequestIR(_Strict):
     action: Action
-    entity: Literal["resident", "staff"] = "resident"  # what the rows are: residents (default) or staff members
+    entity: Literal[entities()] = "resident"  # type: ignore[valid-type]  # what the rows are (the collection registry)
     action_status: NodeStatus
     action_evidence: str = Field(min_length=1, max_length=300)
     where: IRNode | None
@@ -265,6 +252,7 @@ def _validation_details(exc: ValidationError, limit: int = 6) -> list[str]:
 
 _SET_FIELDS = set(SET_FIELDS)
 _DATE_FIELDS = set(DATE_FIELDS)
+_NUMBER_FIELDS = set(registry_fields(kinds=("number",)))
 _GROUP_FIELDS = set(GROUP_FIELDS)
 _ATTRIBUTES = set(ATTRIBUTES)
 _SORT_FIELDS = set(SORT_FIELDS)
@@ -391,13 +379,14 @@ def compile_request_ir(
     projection = [_known_field(item.field, _ATTRIBUTES, "projection") for item in ir.projection]
     aggregate = None
     if ir.aggregate:
-        if ir.aggregate.field != "age":
+        allowed = registry_fields(ir.entity, kinds=("number",))  # age for residents; price, distance ... for rides
+        if ir.aggregate.field not in allowed:
             raise IRCompilationError(
                 "unsupported aggregate field", code="field",
-                details=[f"aggregate.field {ir.aggregate.field!r} is not allowed; allowed: age"],
+                details=[f"aggregate.field {ir.aggregate.field!r} is not allowed; allowed: {', '.join(allowed) or 'none'}"],
                 capability=f"averages/minimums/maximums of {ir.aggregate.field.replace('_', ' ')}",
             )  # fmt: skip
-        aggregate = {"op": ir.aggregate.op, "field": "age"}
+        aggregate = {"op": ir.aggregate.op, "field": ir.aggregate.field}
     sort = None
     if ir.sort:
         sort = {
@@ -488,12 +477,11 @@ def request_ir_from_plan(plan: dict, evidence: str) -> dict:
             elif parts:
                 where_terms.append({"kind": "and", "status": "supported", "evidence": evidence, "children": parts})
             continue
-        if field == "age" or field in COUNT_FIELDS:
+        if field in _NUMBER_FIELDS or field in COUNT_FIELDS:
             bounds = []
-            if body.get("min") is not None:
-                bounds.append(_predicate(field, "gte", body["min"], evidence))
-            if body.get("max") is not None:
-                bounds.append(_predicate(field, "lte", body["max"], evidence))
+            for key, op in (("min", "gte"), ("max", "lte"), ("above", "gt"), ("below", "lt")):  # above/below: NumberRange
+                if body.get(key) is not None:
+                    bounds.append(_predicate(field, op, body[key], evidence))
             if body.get("missing") is True:
                 missing = _predicate(field, "missing", None, evidence)
                 bounds = (
@@ -778,7 +766,7 @@ def _compile_field_terms(field: str, terms: list[IRNode]) -> dict | None:
     if field in COUNT_FIELDS:  # "exactly 2 family members" = between 2 and 2
         terms = [_count_eq_as_between(term) for term in terms]
         return _compile_range_and(field, terms)
-    if field == "age" or field in _DATE_FIELDS:
+    if field in _NUMBER_FIELDS or field in _DATE_FIELDS:
         if any(op in ("eq", "ne", "in", "not_in") for op in operators):
             raise IRCompilationError("set comparison on a range field")
         if any(op == "missing" for op in operators) and len(terms) > 1:
@@ -822,7 +810,7 @@ def _compile_same_field_or(field: str, terms: list[IRNode]) -> dict | None:
         if values:
             result["include"] = values
         return result
-    if field == "age" or field in _DATE_FIELDS:
+    if field in _NUMBER_FIELDS or field in _DATE_FIELDS:
         if set(operators) <= {"missing", "present"}:
             return {"missing": operators[0] == "missing"}
         range_terms = [term for term in terms if term.operator != "missing"]
@@ -934,6 +922,9 @@ def _compile_range_and(field: str, terms: list[IRNode]) -> dict:
     upper: int | date | None = None
     missing: bool | None = None
     is_date = field in _DATE_FIELDS
+    spec = field_spec(field)
+    if spec is not None and spec.kind == "number" and not spec.whole_years:
+        return _compile_measure(terms)  # price, distance ...: strict bounds, decimals
     for term in terms:
         op = term.operator
         if op == "missing":
@@ -985,6 +976,30 @@ def _compile_range_and(field: str, terms: list[IRNode]) -> dict:
         out["missing"] = missing
     if not out:
         raise IRCompilationError("empty range predicate")
+    return out
+
+
+def _compile_measure(terms: list[IRNode]) -> dict:
+    """A measured number (NumberRange): gt → above, gte → min, lt → below, lte → max, between → min and max."""
+    out: dict = {}
+    for term in terms:
+        op = term.operator
+        if op in ("missing", "present"):
+            out["missing"] = op == "missing"
+            continue
+        values = term.value if op == "between" else [term.value]
+        if not isinstance(values, list) or not all(isinstance(v, int | float) and not isinstance(v, bool) for v in values):
+            raise IRCompilationError("a number comparison needs numbers")
+        if op == "between" and len(values) == 2:
+            out["min"], out["max"] = min(values), max(values)
+        elif op in ("gt", "gte", "lt", "lte"):
+            out[{"gt": "above", "gte": "min", "lt": "below", "lte": "max"}[op]] = values[0]
+        else:
+            raise IRCompilationError("unsupported range comparison")
+    if not out:
+        raise IRCompilationError("empty range predicate")
+    if out.get("missing") is False and len(out) > 1:
+        out.pop("missing")
     return out
 
 

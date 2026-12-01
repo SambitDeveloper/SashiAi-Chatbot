@@ -4,7 +4,7 @@ import logging
 
 import pytest
 
-from app.data.repository import DataUnavailable, NotSupported
+from app.data.repository import DataUnavailable, NotSupported, SessionExpired, SourceUnreachable
 from app.data.snf_mcp_repository import SnfMcpRepository, use_credentials
 from app.engine.executor import execute
 from app.models.plan import Filters, QueryPlan
@@ -129,22 +129,37 @@ async def test_calls_are_logged_only_when_enabled(caplog, enabled):
     assert len(logged) == int(enabled)
 
 
-def test_every_route_answers_503_not_500_when_snf_mcp_is_unavailable(settings):
+@pytest.mark.parametrize(
+    ("error", "status", "message"),
+    [
+        # e.g. SNF_MCP_URL pointing at /api (404), snf_mcp down, a timeout: _session raises SourceUnreachable
+        (SourceUnreachable("snf_mcp call to http://127.0.0.1:7100/api failed: MCPError: Not Found (HTTP [404])"), 503,
+         "The assistant can't reach the Care App right now."),
+        # an expired or invalid Cognito token (HTTP 401), staging 2026-11-30: was answered "isn't supported yet"
+        (SessionExpired("snf_mcp call failed: MCPError (HTTP [401, 401])"), 401,
+         "Your session has expired. Please sign in again."),
+        # get_caller refused this user for this facility (a tool error)
+        (DataUnavailable("Facility not permitted for this user."), 403,
+         "Facility not permitted for this user. Check the selected facility"),
+    ],
+)
+def test_every_route_says_what_happened_when_snf_mcp_fails(settings, error, status, message):
+    """Never a 500, and never "not supported" for a failure that is not about the data."""
     from fastapi.testclient import TestClient
 
     from app.main import create_app
 
     repo, _ = _repo(ADMIN)
 
-    async def down(tool, args):  # e.g. SNF_MCP_URL pointing at /api: 404 Not Found
-        raise DataUnavailable("snf_mcp call to http://127.0.0.1:7100/api failed: MCPError: Not Found")
+    async def down(tool, args):
+        raise error
 
     repo._call = down
     signed_in = {"Authorization": "Bearer token", "x-facility-id": "fac-1"}
     with TestClient(create_app(settings=settings, repo=repo, use_default_translator=False)) as c:  # startup survives
         for r in (c.get("/api/meta", headers=signed_in),
                   c.post("/api/query", json={"query": "How many residents are there?"}, headers=signed_in)):  # fmt: skip
-            assert r.status_code == 503 and "isn't supported" in r.json()["error"]
+            assert r.status_code == status and r.json()["error"].startswith(message)
 
 
 @pytest.mark.parametrize("statuses", [["away"], ["active", "away"]])

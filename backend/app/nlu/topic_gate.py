@@ -17,6 +17,7 @@ from typing import Protocol
 
 import numpy as np
 
+from app.data.schema_config import collection_examples
 from app.nlu.topic_examples import OFF_TOPIC, RESIDENT
 
 log = logging.getLogger(__name__)
@@ -70,7 +71,7 @@ class TopicGate:
     def load(self) -> None:
         """Load the model and embed the reference examples (blocking; call via start())."""
         embedder = self._factory()
-        self._resident = _normalise(embedder.embed(RESIDENT))
+        self._resident = _normalise(embedder.embed([*RESIDENT, *collection_examples()]))  # + beds, rides ... (registry)
         self._off_topic = _normalise(embedder.embed(OFF_TOPIC))
         self._embedder = embedder
 

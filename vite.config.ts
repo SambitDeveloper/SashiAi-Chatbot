@@ -24,7 +24,9 @@ export default defineConfig(() => {
         process.env.DISABLE_HMR === 'true'
           ? null
           : onWindowsDriveUnderWsl
-            ? { usePolling: true, interval: 300 }
+            ? // poll only the UI's own files: polling the Python backend (.venv: ~13k files) over /mnt/c takes
+              // longer than the interval, and Vite then never answers a page request
+              { usePolling: true, interval: 300, ignored: ['**/backend/**', '**/dist/**', '**/deploy/**'] }
             : {},
       // Forward API calls to the Python backend (uvicorn) during development.
       proxy: {

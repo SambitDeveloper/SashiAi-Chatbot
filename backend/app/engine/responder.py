@@ -5,7 +5,7 @@ from typing import Any
 
 from app.data.relations import FAMILY_VIEW_FIELDS
 from app.data.repository import Resident
-from app.data.schema_config import output_fields
+from app.data.schema_config import collection_of, output_fields, registry_fields
 from app.engine.describe import (
     ATTRIBUTE_LABELS,
     CARE_TYPE_LABELS,
@@ -205,6 +205,8 @@ def build_response(plan: QueryPlan, data: ExecutionData) -> dict[str, Any]:
     scope = f" matching {filter_text}" if filter_text else ""
     if plan.entity == "staff" and plan.is_data_query:
         return _staff_response(plan, data, filter_text)
+    if plan.entity not in (None, "resident", "staff") and plan.is_data_query:
+        return _collection_response(plan, data, filter_text)
 
     if plan.action == "help":
         return {
@@ -355,7 +357,7 @@ def build_response(plan: QueryPlan, data: ExecutionData) -> dict[str, Any]:
         }
 
     if plan.action == "aggregate":
-        op = {"avg": "Average", "max": "Highest", "min": "Lowest"}[plan.aggregate.op]
+        op = {"avg": "Average", "max": "Highest", "min": "Lowest", "sum": "Total"}[plan.aggregate.op]
         if data.group_values is not None:
 
             def shown(g) -> str:
@@ -573,4 +575,75 @@ def _staff_response(plan: QueryPlan, data: ExecutionData, filter_text: str) -> d
         "entity": "staff",
         "residentsSample": [_staff_row(r) for r in rows],
         "columns": _staff_columns(plan),
+    }
+
+
+# ---------------------------------------------------------------------- registry collections (beds, transport ...)
+def _shown(name: str, value) -> str:
+    """One row value as shown: a list (several residents) joined, a missing value "Not recorded"."""
+    if value in (None, []):
+        return "Not recorded"
+    return ", ".join(label_value(name, str(v)) for v in value) if isinstance(value, list) else label_value(name, str(value))
+
+
+def _collection_response(plan: QueryPlan, data: ExecutionData, filter_text: str) -> dict[str, Any]:
+    """The answer for a registry collection read straight from the Care App, worded only from the registry: its
+    labels, its fields' labels and values. Every number comes from the rows."""
+    spec = collection_of(plan.entity)
+
+    def noun(n: int) -> str:
+        return f"{n} {spec.one if n == 1 and spec.one else spec.label}"
+
+    covers = f" Only {spec.label} {data.collection_scope} are included." if data.collection_scope else ""
+    as_of = f" (as of {data.collection_as_of})" if data.collection_as_of else ""
+    # "2 of 6 beds match Status: Available" / "6 beds"
+    verb = "matches" if data.matched == 1 else "match"
+    which = (noun(data.matched) if not filter_text else f"{noun(data.matched)} {verb} {filter_text}"
+             if data.matched == data.total else f"{data.matched} of {noun(data.total)} {verb} {filter_text}")
+    if plan.action == "breakdown":
+        denom = data.matched or 1
+        label = " × ".join(GROUP_LABELS.get(g, g) for g in plan.group_by)
+        breakdown = [
+            {"key": "|".join(g.key), "label": " · ".join(label_value(f, k) for f, k in zip(plan.group_by, g.key, strict=True)),
+             "count": g.count, "percentage": round(g.count / denom * 100, 1)}
+            for g in data.groups or []
+        ]  # fmt: skip
+        parts = "; ".join(f"{b['label']}: {b['count']} ({b['percentage']}%)" for b in breakdown[:12])
+        return {"headline": f"{noun(data.matched)} by {label}", "breakdown": breakdown, "count": data.matched,
+                "summaryText": f"{which}{as_of}: {parts}.{covers}"}  # fmt: skip
+    if plan.action == "aggregate":
+        op = {"avg": "Average", "max": "Highest", "min": "Lowest", "sum": "Total"}[plan.aggregate.op]
+        what = ATTRIBUTE_LABELS.get(plan.aggregate.field, plan.aggregate.field)
+        value = "not recorded" if data.aggregate_value is None else f"{data.aggregate_value:g}"
+        out = {"headline": f"{op} {what}: {value}", "aggregateValue": data.aggregate_value, "count": data.matched,
+               "summaryText": f"{op} {what.lower()}: {value}, over {which}{as_of}.{covers}"}  # fmt: skip
+        if data.group_values:  # one value per group
+            out["breakdown"] = [
+                {"key": "|".join(g.key), "count": g.count, "value": g.value,
+                 "label": " · ".join(label_value(f, k) for f, k in zip(plan.group_by, g.key, strict=True)),
+                 "percentage": round(g.count / (data.matched or 1) * 100, 1)}
+                for g in data.group_values
+            ]  # fmt: skip
+            shown = ["not recorded" if b["value"] is None else f"{b['value']:g}" for b in out["breakdown"][:12]]
+            out["summaryText"] += " " + "; ".join(f"{b['label']}: {v}" for b, v in zip(out["breakdown"][:12], shown, strict=True)) + "."
+        return out
+    if plan.action == "count":
+        return {"headline": noun(data.matched), "count": data.matched,
+                "summaryText": f"{which}{as_of}.{covers}"}  # fmt: skip
+    rows = data.rows or []
+    shown = plan.output_fields or [n for n in registry_fields(plan.entity, show=True) if n != spec.title]
+    has_more = len(rows) < data.matched
+    sample = [{"firstName": r.get(spec.title) or "Not recorded", "lastName": "", "residentId": "",
+               **{n: _shown(n, r.get(n)) for n in shown}} for r in rows]  # fmt: skip
+    more = f" Showing {len(rows)} of {data.matched}." if has_more else ""
+    return {
+        "headline": noun(data.matched),
+        "summaryText": f"{which}{as_of}.{more}{covers}",
+        "count": data.matched,
+        "totalMatched": data.matched,
+        "returnedCount": len(rows),
+        "hasMore": has_more,
+        "entity": plan.entity,
+        "residentsSample": sample,
+        "columns": [{"key": n, "label": ATTRIBUTE_LABELS.get(n, n), "attribute": n} for n in shown],
     }

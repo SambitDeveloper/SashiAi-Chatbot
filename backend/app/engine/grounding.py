@@ -28,7 +28,7 @@ from app.data.relations import (
     plan_uses_family,
 )
 from app.data.repository import FIELD_MAP
-from app.data.schema_config import output_fields, single_record_only
+from app.data.schema_config import FILTER_KINDS, collection_of, output_fields, registry_fields, single_record_only
 from app.data.staff import staff_config
 from app.models.plan import (
     ALL_TEXT_MATCH_FIELDS,
@@ -533,6 +533,8 @@ def check_plan(
         return g
     if plan.entity == "staff":
         return check_staff_plan(plan, question, mask, index, previous_filters, uses_previous)
+    if plan.entity not in (None, "resident"):
+        return check_collection_plan(plan, question, structure, previous_filters, uses_previous)
     low = question.lower()
     # ---------------------------------------------------------------- structure: does the plan answer THIS question?
     if structure is not None:
@@ -811,7 +813,7 @@ def check_plan(
     return g
 
 
-_DATE_FIELDS = ("admission_date", "created_date", "discharge_date")
+_DATE_FIELDS = registry_fields("resident", kinds=("date",))
 _CLAUSE_BREAK = re.compile(r"[,.;?!]|\b(?:who|which|that|whose|where|but|while|whereas)\b")
 
 
@@ -835,6 +837,49 @@ def _negation_scopes(low: str, start: int) -> bool:
     """A negation word occurs before `start` in the same clause."""
     clause_start = max((m.end() for m in _CLAUSE_BREAK.finditer(low, 0, start)), default=0)
     return bool(_NEGATION.search(low[clause_start:start]))
+
+
+def check_collection_plan(plan: QueryPlan, question: str, structure, previous_filters: dict | None,
+                          uses_previous: bool) -> Grounding:
+    """A plan about a registry collection read straight from the Care App (beds, transport requests ...), checked
+    against the question with the collection's OWN fields (the registry), never the residents' rules: the operation
+    asked for, text matches only with a "starts with / contains" cue, every fixed value / number / date it uses said
+    in the question (a number may be written in another unit the field converts), every date the question says used."""
+    g = Grounding(plan)
+    spec = collection_of(plan.entity)
+    low = question.lower().replace("’", "'")
+    words = set(re.findall(r"[a-z]+", low))
+    prev = previous_filters or {} if uses_previous else {}
+    ops = set(structure.operations) if structure is not None else set()
+    if not ops & {"breakdown", "aggregate"} and not plan.group_by:
+        if plan.action == "count" and ops == {"list"}:
+            g.missing.append(f"operation: list the {spec.label} (the question asks which ones, not how many)")
+        elif plan.action == "list" and ops == {"count"}:
+            g.missing.append(f"operation: count the {spec.label} (the question asks how many)")
+    _check_text_matches(plan.filters, question, prev, g)
+    numbers = [float(n) for n in re.findall(r"\d+(?:\.\d+)?", low)]
+    dates = parse_dates(low, date_type.today(), ahead=bool(spec.source.get("future_dates")), calendar=True)
+    for name, f in spec.fields.items():
+        cond = getattr(plan.filters, name, None)
+        if cond is None or name in prev:
+            continue
+        if f.kind == "value":  # each value (or its label / an alias) is in the question
+            for v in {*(cond.include or []), *(cond.exclude or [])}:
+                said = {v.lower().replace("_", " "), (f.values or {}).get(v, "").lower()}
+                said |= {w for w, vals in f.aliases.items() if v in vals}
+                if not any(s and re.search(rf"\b{re.escape(s)}", low) for s in said):
+                    g.invented.append(f"{(f.label or name).lower()} {v}")
+        elif f.kind == "number" and cond.has_range:  # each bound is a number of the question (or converted from one)
+            factors = {1.0, *f.units.values()}
+            for bound in (cond.min, cond.max, getattr(cond, "above", None), getattr(cond, "below", None)):
+                if bound is not None and not any(abs(bound - n * k) <= 0.01 * max(1.0, bound) for n in numbers for k in factors):
+                    g.invented.append(f"{(f.label or name).lower()} {bound:g}")
+        elif f.kind == "date" and cond.has_range and not dates and not words & {"date", "day", "days", "when"}:
+            g.invented.append(f"{(f.label or name).lower()} dates")
+    date_field = spec.source.get("date_field")
+    if dates and date_field and getattr(plan.filters, date_field, None) is None and date_field not in (plan.group_by or []):
+        g.missing.append(f'the date "{question[dates[0].start:dates[0].end]}"')
+    return g
 
 
 def _check_structure_semantics(plan: QueryPlan, low: str, mask: MaskResult, structure, g: "Grounding") -> None:
@@ -869,13 +914,15 @@ def _check_structure_semantics(plan: QueryPlan, low: str, mask: MaskResult, stru
             g.missing.append("operation: count the residents (the question asks how many)")
 
 
-_COUNT_FIELDS = ("family_count", "staff_count", "staff_resident_count")
-_RELATION_SET_FIELDS = ("family_relation", "family_type", "family_flags", "family_member", "staff_status",
-                        "staff_facility", "staff_type", "staff_name")  # fmt: skip
-_ALL_FIELDS = (
-    "status", "care_type", "facility", "gender", "primary_caregiver", "room_number",
-    "age", "admission_date", "created_date", "discharge_date",
+_COUNT_FIELDS = (*registry_fields("resident", kinds=("count",)), *registry_fields("staff", kinds=("count",), own=True))
+# conditions on RELATED records (any family member, the staff member's own facts, any assigned staff member): their
+# exclusion can carry a question's negation ("no daughter listed", "not a provider")
+_RELATION_SET_FIELDS = tuple(
+    dict.fromkeys([*registry_fields("resident", kinds=("value", "text"), via="family"),
+                   *registry_fields("resident", kinds=("value", "text"), via="staff"),
+                   *registry_fields("staff", kinds=("value", "text"))])
 )  # fmt: skip
+_ALL_FIELDS = registry_fields("resident", kinds=FILTER_KINDS, via=None)  # the resident's own fields
 
 
 def _check_missing_values(f, question: str, low: str, mask, prev: dict, detector, g: "Grounding") -> None:

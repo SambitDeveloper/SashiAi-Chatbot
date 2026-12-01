@@ -64,6 +64,8 @@ def required_capabilities(plan: QueryPlan, policy: AccessPolicy | None = None) -
         return []
     fields = plan_fields(plan)
     needed: list[str] = []
+    if plan.entity not in (None, "resident", "staff"):  # a registry collection: the capability that is base_of it
+        return [p.base_capability(plan.entity)]
     if plan.entity == "staff":
         needed.append(p.base_capability("staff"))
         resident_fields = {n for n in fields if n not in _STAFF_OWN}

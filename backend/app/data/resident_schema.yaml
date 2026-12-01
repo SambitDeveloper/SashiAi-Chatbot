@@ -325,3 +325,462 @@ comparable:
   room_number: {kind: value}
   facility: {kind: relation, entity: facility, identity_field: facilityId}        # facility identity, never its name
   primary_caregiver: {kind: relation_set, entity: staff, identity_field: assignedStaff}   # staff record ids (staffs.cName)
+
+# 9. THE COLLECTION REGISTRY: every collection a question can be about, and every field a plan may use, ONCE. The plan
+#    contract (app/models/plan.py), the model's field list (app/nlu/request_ir.py, prompt.py), the labels
+#    (app/engine/describe.py) and the field maps are derived from here; adding a collection or a field = an entry here.
+#    Read by app/data/schema_config.py (collections()); tests/test_registry.py proves the derived lists.
+#
+#    Per collection: entity (the plan's `entity`; resident = the default), label, conditions_from (another collection
+#    whose conditions apply to the related records), single (reject: a single-record field in a list plan is refused),
+#    fields. Per field (the plan's name, unique across collections unless it is the same field through a relation):
+#      kind    value  = one of `values` (value → label; `data` = the values recorded) · text = free text (exact names,
+#                       starts_with / contains)
+#              number = a measured number (age) · date · count = number of related records (always known, 0 = none)
+#              show   = shown only (never a condition) · sort = sort key only
+#      view    the field of the collection's view that holds it (resident view: `fields` above; staff: app/data/staff.py)
+#      filter / group / sort / show: what a plan may do with it (filter: default true for value, text, number, date,
+#              count) · label: the condition chip · group_label: the breakdown column · show_label: the shown column
+#      via     relation it comes through (family, staff): in a resident plan it describes ANY related record
+#      own     staff entity only (a staff member's own fact, never a resident condition)
+#
+#    Collections read straight from one Care App collection (no view of their own) also give:
+#      source  collection (the Care App collection), unwind (an array field: one row per element), as_of (a timestamp
+#              field: answers say "as of <latest>"), date_field (the date field a day range is pushed down to)
+#      relations  name → {collection, local, foreign, fields}: one related record joined in (scoped by snf_mcp)
+#      words   how people name the rows (the question is about this collection; the model gets its section)
+#    and per field: many (several values per record, e.g. a conference's residents: a condition holds for ANY),
+#    size (a number: how many items a list holds), value_words (false: only the aliases name a value)
+#      title   the field naming each row in a list · one: the singular label · category: the response category
+#    and per field: from (the document path; relation.path for a related record; a list = joined with spaces),
+#    fallback (a path used when `from` is empty), map (stored value → plan value), local_time (a UTC instant shown in
+#    the facility's time zone; a date field compares its local day). For answering without the model
+#    (app/nlu/direct_query.py collection_plan): source.future_dates (dates are scheduled: tomorrow, next week ...),
+#    aliases (word → values, besides each value and its label), group_words (words asking for a breakdown by the field:
+#    "occupancy"), missing_words (word → the field is not recorded, plus implied conditions: "unassigned"), names_of
+#    (resident: a resident named in the question is a value of this field). Number fields: whole_years (age: whole
+#    numbers, "over 80" = 81+), unit (what the stored number is in), units (word → factor to the stored unit, e.g.
+#    km: 0.621371 for a field in miles), words (how people name the field: price, cost, fare). Text fields: vocabulary
+#    (the values recorded are loaded per user, so "rides to the hospital" is understood without the model)
+#      single  shown for ONE looked-up record only, never in a list (privacy)
+collections:
+  residents:
+    entity: resident
+    label: residents
+    fields:
+      status:
+        kind: value
+        view: status
+        group: true
+        show: true
+        label: Status
+        group_label: Status
+        show_label: Status
+        values: {active: Active, away: Away, inactive: Inactive, pending: Pending Intake, admitted: Recently Admitted,
+                 discharged: Discharged}
+      care_type:
+        kind: value
+        view: careType
+        group: true
+        show: true
+        label: Care Type
+        group_label: Care Type
+        show_label: Care Type
+        values: {assisted_living: Assisted Living, memory_care: Memory Care, independent_living: Independent Living,
+                 skilled_nursing: Skilled Nursing, respite_care: Respite Care}
+      facility:
+        kind: text
+        view: wing
+        group: true
+        show: true
+        label: Facility
+        group_label: Facility
+        show_label: Facility
+      gender:
+        kind: value
+        view: gender
+        group: true
+        show: true
+        label: Gender
+        group_label: Gender
+        show_label: Gender
+        values: {Female: Female, Male: Male, Other: Other}
+      primary_caregiver:
+        kind: text
+        view: primaryCaregiver
+        group: true
+        show: true
+        label: Caregiver
+        group_label: Caregiver
+        show_label: Primary Caregiver
+      room_number: {kind: text, view: roomNumber, show: true, label: Room, show_label: Room}
+      admission_date: {kind: date, view: admissionDate, sort: true, show: true, label: Admitted, show_label: Admission Date}
+      created_date: {kind: date, view: createdDate, sort: true, show: true, label: Registered,
+                     show_label: Registration Date}
+      discharge_date: {kind: date, view: dischargeDate, sort: true, show: true, label: Discharged,
+                       show_label: Discharge Date}
+      age: {kind: number, whole_years: true, view: age, sort: true, show: true, show_label: Age}
+      last_name: {kind: sort, view: lastName, sort: true}
+      resident_id: {kind: show, show: true, show_label: Resident ID}
+      emergency_contact: {kind: show, single: true, show: true, show_label: Emergency Contact}
+      # the family relation (familymembers; app/data/relations.py): ANY member of the resident
+      family_relation: {kind: value, values: data, via: family, view: familyRelations, label: Family}
+      family_type:
+        kind: value
+        via: family
+        view: familyTypes
+        label: Family contact
+        values: {family: family, emergency: emergency}
+      family_flags:
+        kind: value
+        via: family
+        view: familyFlags
+        label: Family with
+        values: {portal_access: portal access, app_access: app access, health_access: health access,
+                 guarantor: guarantor, has_email: an email on file, has_phone: a phone number on file}
+      family_member: {kind: value, values: data, via: family, view: familyIds}  # family_N / person_N → record ids
+      family_count: {kind: count, via: family, view: familyCount, sort: true, show: true,
+                     show_label: Number of Family Members}
+      family_members: {kind: show, via: family, view: familyMembers, show: true, show_label: Family Members}
+      family_relationship: {kind: show, single: true, via: family, show: true}
+      # the staff relation (app/data/staff.py): ANY active assigned staff member of the resident
+      staff_role: {kind: value, values: data, via: staff, view: staffRoles}
+      staff_designation: {kind: text, via: staff, view: staffDesignations}
+      staff_count: {kind: count, via: staff, view: staffCount}
+      staff_name: {kind: text, via: staff, view: staffNames}
+      care_team: {kind: show, via: staff, show: true, show_label: Care Team}
+      primary_physician: {kind: show, via: staff, show: true, show_label: Primary Physician}
+  staffs:
+    entity: staff
+    label: staff members
+    # every resident condition (except those about the resident's own staff) applies to the staff member's assigned
+    # residents ("nurses with residents in memory care")
+    conditions_from: residents
+    single: reject                    # a `single` field in a list plan is refused (residents: left out of the list)
+    fields:
+      staff_role: {kind: value, values: data, view: role, group: true, show: true, label: Staff role, group_label: Role,
+                   show_label: Role}
+      staff_designation: {kind: text, view: designation, group: true, show: true, label: Staff designation,
+                          group_label: Designation, show_label: Designation}
+      staff_status:
+        kind: value
+        own: true
+        view: status
+        group: true
+        show: true
+        label: Staff status
+        group_label: Staff Status
+        show_label: Status
+        values: {active: active, inactive: inactive}
+      staff_facility: {kind: text, own: true, view: facility, group: true, show: true, label: Staff facility,
+                       group_label: Facility, show_label: Facility}
+      staff_type:
+        kind: value
+        own: true
+        view: type
+        group: true
+        show: true
+        label: Staff type
+        group_label: Staff Type
+        show_label: Staff Type
+        values: {provider: Provider, facility_staff: Facility Staff, external_user: External User}
+      staff_name: {kind: text, view: name, sort: true, label: Staff member, show_label: Name}
+      staff_resident_count: {kind: count, own: true, view: residentCount, sort: true, show: true,
+                             show_label: Assigned Residents}
+      staff_email: {kind: show, own: true, single: true, view: email, show: true, show_label: Email}
+      staff_phone: {kind: show, own: true, single: true, view: phone, show: true, show_label: Phone}
+      staff_residents: {kind: show, own: true, single: true, view: residents, show: true,
+                        show_label: Assigned Residents}
+  beds:
+    entity: bed
+    label: beds
+    one: bed
+    category: BED
+    words: [bed, beds, occupancy, vacancy, vacancies, occupied, unoccupied, vacant]
+    source: {collection: beds, unwind: beds, as_of: updatedAt}   # one document per room (PointClickCare sync)
+    title: bed_room
+    fields:
+      bed_room: {kind: text, from: roomId, group: true, sort: true, show: true, label: Room, group_label: Room,
+                 show_label: Room}
+      bed_name: {kind: show, from: beds.description, show: true, show_label: Bed}
+      bed_status:
+        kind: value
+        aliases: {free: [available], empty: [available], vacant: [available], open: [available], unoccupied: [available],
+                  vacancy: [available], vacancies: [available], unused: [available], taken: [occupied],
+                  filled: [occupied], full: [occupied], used: [occupied]}
+        group_words: [occupancy]
+        from: beds.isOccupied
+        map: {true: occupied, false: available}
+        values: {occupied: Occupied, available: Available}
+        group: true
+        show: true
+        label: Status
+        group_label: Bed status
+        show_label: Status
+      bed_medicare:
+        kind: value
+        aliases: {medicare: [medicare]}
+        from: beds.isMedicareCertified
+        map: {true: medicare, false: not_medicare}
+        values: {medicare: Medicare-certified, not_medicare: Not Medicare-certified}
+        group: true
+        show: true
+        label: Medicare
+        group_label: Medicare
+        show_label: Medicare
+      bed_medicaid:
+        kind: value
+        aliases: {medicaid: [medicaid]}
+        from: beds.isMedicaidCertified
+        map: {true: medicaid, false: not_medicaid}
+        values: {medicaid: Medicaid-certified, not_medicaid: Not Medicaid-certified}
+        group: true
+        show: true
+        label: Medicaid
+        group_label: Medicaid
+        show_label: Medicaid
+      bed_companion:
+        kind: value
+        aliases: {companion: [companion]}
+        from: beds.isCompanionBed
+        map: {true: companion, false: not_companion}
+        values: {companion: Companion bed, not_companion: Not a companion bed}
+        group: true
+        show: true
+        label: Companion
+        group_label: Companion
+        show_label: Companion
+  transportationrequests:
+    entity: ride
+    label: transport requests
+    one: transport request
+    category: TRANSPORT
+    words: [ride, rides, transport, transportation, trip, trips, pickup, pickups, travel, driver, drivers, driving]
+    source: {collection: transportationrequests, date_field: ride_date, future_dates: true}  # no soft-deleted ones
+    relations:                        # the resident by cName (residents.cName), the driver by driverCName (staffs.cName)
+      resident: {collection: residents, local: cName, foreign: cName, fields: {firstName: 1, lastName: 1, unitNo: 1}}
+      driver: {collection: staffs, local: driverCName, foreign: cName, fields: {name: 1}}
+    title: ride_resident
+    fields:
+      ride_status:
+        kind: value
+        aliases: {waiting: [Pending], confirmed: [Approved], ongoing: [Started], progress: [Started],
+                  complete: [Completed], done: [Completed], finished: [Completed], declined: [Rejected],
+                  canceled: [Cancelled], open: [Pending, Approved, Arrived, Started],
+                  active: [Pending, Approved, Arrived, Started]}
+        from: status
+        values: {Pending: Pending, Approved: Approved, Arrived: Arrived, Started: Started, Completed: Completed,
+                 Rejected: Rejected, Cancelled: Cancelled}
+        group: true
+        show: true
+        label: Status
+        group_label: Status
+        show_label: Status
+      ride_date: {kind: date, from: appointmentStartTime, local_time: true, group: true, sort: true, show: true,
+                  label: Appointment, group_label: Day, show_label: Appointment}
+      ride_pickup: {kind: show, from: pickupTime, local_time: true, show: true, show_label: Pickup}
+      ride_destination: {kind: text, from: destinationType, group: true, show: true, label: Destination,
+                         group_label: Destination, show_label: Destination, vocabulary: true}
+      ride_address: {kind: text, from: address, show: true, label: Address, show_label: Address}
+      ride_round_trip:
+        kind: value
+        aliases: {return trip: [round_trip]}
+        from: roundTrip
+        map: {true: round_trip, false: one_way}
+        values: {round_trip: Round trip, one_way: One way}
+        group: true
+        show: true
+        label: Trip type
+        group_label: Trip type
+        show_label: Trip
+      ride_resident: {kind: text, from: [resident.firstName, resident.lastName], fallback: newAdmissionName, group: true,
+                      show: true, label: Resident, group_label: Resident, show_label: Resident, names_of: resident}
+      ride_room: {kind: text, from: resident.unitNo, show: true, label: Room, show_label: Room}
+      ride_price: {kind: number, from: price, unit: dollars, units: {dollar: 1, dollars: 1, usd: 1, $: 1},
+                   words: [price, prices, cost, costs, costing, fare, fares, charge, charges, charged, amount, priced],
+                   sort: true, show: true, label: Price, show_label: Price ($)}
+      ride_distance: {kind: number, from: distance, unit: miles,
+                      units: {mile: 1, miles: 1, mi: 1, km: 0.621371, kms: 0.621371, kilometer: 0.621371,
+                              kilometers: 0.621371, kilometre: 0.621371, kilometres: 0.621371},
+                      words: [distance, distances, far, covered, cover, covering, travelled, traveled],
+                      sort: true, show: true, label: Distance, show_label: Distance (miles)}
+      ride_travel_time: {kind: number, from: estimatedTravelTime, unit: minutes,
+                         units: {minute: 1, minutes: 1, mins: 1, min: 1, hour: 60, hours: 60, hr: 60, hrs: 60},
+                         words: [journey, duration, took, take, takes, travel time], sort: true, show: true,
+                         label: Travel time,
+                         show_label: Travel time (minutes)}
+      ride_complimentary:
+        kind: value
+        from: isComplimentary
+        map: {true: complimentary, false: paid}
+        values: {complimentary: Complimentary, paid: Paid}
+        aliases: {free: [complimentary], "free of charge": [complimentary], chargeable: [paid]}
+        group: true
+        show: true
+        label: Charge
+        group_label: Charge
+        show_label: Charge
+      ride_driver: {kind: text, from: driver.name, fallback: driverName, group: true, sort: true, show: true,
+                    label: Driver, group_label: Driver, show_label: Driver, names_of: staff,
+                    missing_words: {unassigned: {ride_status: [Pending, Approved]}}}  # rides still waiting for one
+  careConferences:
+    entity: conference
+    label: care conferences
+    one: care conference
+    category: CARE_CONFERENCE
+    words: [conference, conferences, meeting, meetings, care conference, care conferences, careconference]
+    # date = UTC instant of midnight of the facility's day (careConference.service.ts), so it is read in local time
+    source: {collection: careConferences, date_field: conference_date, future_dates: true}
+    relations:                        # every person by cName (scoped to the facility by snf_mcp)
+      residents: {collection: residents, local: residentCNames, foreign: cName, fields: {firstName: 1, lastName: 1}}
+      family: {collection: familymembers, local: familyMemberCNames, foreign: cName, fields: {name: 1}}
+      team: {collection: staffs, local: careTeamCNames, foreign: cName, fields: {name: 1}}
+      host: {collection: staffs, local: staffCName, foreign: cName, fields: {name: 1}}
+    title: conference_resident
+    fields:
+      conference_status:
+        kind: value
+        from: status
+        values: {SCHEDULED: Scheduled, IN_PROGRESS: In progress, IN_REVIEW: In review, COMPLETED: Completed,
+                 CANCELLED: Cancelled}
+        aliases: {ongoing: [IN_PROGRESS], running: [IN_PROGRESS], review: [IN_REVIEW], reviewed: [IN_REVIEW],
+                  done: [COMPLETED], complete: [COMPLETED], held: [COMPLETED], finished: [COMPLETED],
+                  canceled: [CANCELLED], open: [SCHEDULED, IN_PROGRESS]}
+        group: true
+        show: true
+        label: Status
+        group_label: Status
+        show_label: Status
+      conference_date: {kind: date, from: date, local_time: true, group: true, sort: true, show: true, label: Date,
+                        group_label: Day, show_label: Date}
+      conference_time: {kind: show, from: startTime, show: true, show_label: Start time}
+      conference_duration: {kind: number, from: duration, unit: minutes,
+                            units: {minute: 1, minutes: 1, mins: 1, min: 1, hour: 60, hours: 60, hr: 60, hrs: 60},
+                            words: [duration, lasted, lasting, length], sort: true, show: true, label: Duration,
+                            show_label: Duration (minutes)}
+      conference_type: {kind: text, from: meetingType, vocabulary: true, group: true, show: true, label: Meeting type,
+                        group_label: Meeting type, show_label: Meeting type}
+      conference_where: {kind: text, from: where, vocabulary: true, group: true, show: true, label: Format,
+                         group_label: Format, show_label: Format}
+      conference_location: {kind: text, from: location, show: true, label: Location, show_label: Location}
+      conference_resident: {kind: text, many: true, from: [residents.firstName, residents.lastName], names_of: resident,
+                            group: true, show: true, label: Resident, group_label: Resident, show_label: Residents}
+      conference_family: {kind: text, many: true, from: family.name, names_of: family, group: true, show: true,
+                          label: Family member, group_label: Family member, show_label: Family}
+      conference_care_team: {kind: text, many: true, from: team.name, names_of: staff, group: true, show: true,
+                             label: Care team, group_label: Care team member, show_label: Care team}
+      conference_host: {kind: text, from: host.name, names_of: staff, group: true, show: true, label: Host,
+                        group_label: Host, show_label: Host}
+  # chat (the Care App's Messages): who talks with whom and when, NEVER what was said. snf_mcp removes the encrypted
+  # text, previews, keys and attachment names before any pipeline stage. A family member chats as their resident.
+  conversations:
+    entity: chat
+    label: conversations
+    one: conversation
+    category: CONVERSATION
+    words: [conversation, conversations, chat, chats, thread, threads, inbox, message, messages]
+    source: {collection: conversations, date_field: chat_last_message}
+    relations:                        # participants[].cName: residents and staff (admins are staff records)
+      residents: {collection: residents, local: participants.cName, foreign: cName, fields: {firstName: 1, lastName: 1}}
+      staff: {collection: staffs, local: participants.cName, foreign: cName, fields: {name: 1}}
+    title: chat_group
+    fields:
+      chat_type:
+        kind: value
+        from: type
+        values: {DIRECT: Direct, GROUP: Group}
+        aliases: {private: [DIRECT], "one to one": [DIRECT], groups: [GROUP]}
+        group: true
+        show: true
+        label: Type
+        group_label: Type
+        show_label: Type
+      chat_group: {kind: text, from: group.name, group: true, show: true, label: Group, group_label: Group,
+                   show_label: Group}
+      chat_resident: {kind: text, many: true, from: [residents.firstName, residents.lastName], names_of: resident,
+                      group: true, show: true, label: Resident, group_label: Resident, show_label: Residents}
+      chat_staff: {kind: text, many: true, from: staff.name, names_of: staff, group: true, show: true,
+                   label: Staff member, group_label: Staff member, show_label: Staff}
+      chat_members: {kind: number, size: true, from: participants, words: [members, people, participants],
+                     sort: true, show: true, label: Members, show_label: Members}
+      chat_last_message: {kind: date, from: lastMessage.sentAt, local_time: true, group: true, sort: true, show: true,
+                          label: Last message, group_label: Day, show_label: Last message}
+      chat_last_status:
+        kind: value
+        from: lastMessage.status
+        values: {SENT: Sent, DELIVERED: Delivered, READ: Read}
+        value_words: false                # "sent" / "read" are verbs too: only these words name a status
+        aliases: {unread: [SENT, DELIVERED], unseen: [SENT, DELIVERED], seen: [READ], delivered: [DELIVERED],
+                  undelivered: [SENT], "not delivered": [SENT], "been read": [READ], "were read": [READ],
+                  "was read": [READ]}
+        group: true
+        show: true
+        label: Last message
+        group_label: Last message status
+        show_label: Last message status
+      chat_unread: {kind: number, from: unreadCount, words: [unread messages, unread message], sort: true, show: true,
+                    label: Unread, show_label: Unread messages}  # the caller's own (staff tool); not in the database
+  messages:
+    entity: message
+    label: messages
+    one: message
+    category: MESSAGE
+    words: [message, messages, msg, msgs, texts, chat, chats, conversation, conversations]
+    source: {collection: messages, date_field: message_date}
+    relations:                        # the sender (a resident or a staff member) and the conversation
+      sender_resident: {collection: residents, local: senderCName, foreign: cName, fields: {firstName: 1, lastName: 1}}
+      sender_staff: {collection: staffs, local: senderCName, foreign: cName, fields: {name: 1}}
+      conversation: {collection: conversations, local: conversationId, foreign: _id, fields: {type: 1, group: 1}}
+    title: message_sender
+    fields:
+      message_sender: {kind: text, from: [sender_resident.firstName, sender_resident.lastName],
+                       fallback: sender_staff.name, names_of: [resident, staff], group: true, show: true,
+                       label: Sender, group_label: Sender, show_label: Sender}
+      message_sender_role:
+        kind: value
+        from: senderRole
+        values: {RESIDENT: Resident, STAFF: Staff, ADMIN: Admin}
+        aliases: {residents: [RESIDENT], admins: [ADMIN]}
+        group: true
+        show: true
+        label: Sent by
+        group_label: Sent by
+        show_label: Sent by
+      message_type:
+        kind: value
+        from: messageType
+        values: {USER: Message, SYSTEM: System notice, OBJECT_SHARE: Shared item}
+        aliases: {system: [SYSTEM], shared: [OBJECT_SHARE]}
+        group: true
+        show: true
+        label: Kind
+        group_label: Kind
+        show_label: Kind
+      message_status:
+        kind: value
+        from: status
+        values: {SENT: Sent, DELIVERED: Delivered, READ: Read}
+        value_words: false                # "sent" / "read" are verbs too: only these words name a status
+        aliases: {unread: [SENT, DELIVERED], unseen: [SENT, DELIVERED], seen: [READ], delivered: [DELIVERED],
+                  undelivered: [SENT], "not delivered": [SENT], "been read": [READ], "were read": [READ],
+                  "was read": [READ]}
+        group: true
+        show: true
+        label: Status
+        group_label: Status
+        show_label: Status
+      message_date: {kind: date, from: createdAt, local_time: true, group: true, sort: true, show: true, label: Sent on,
+                     group_label: Day, show_label: Sent}
+      message_attachments: {kind: number, size: true, from: attachments, words: [attachment, attachments],
+                            sort: true, show: true, label: Attachments, show_label: Attachments}
+      message_chat_type:
+        kind: value
+        from: conversation.type
+        values: {DIRECT: Direct, GROUP: Group}
+        group: true
+        show: true
+        label: Conversation
+        group_label: Conversation type
+        show_label: Conversation
+      message_group: {kind: text, from: conversation.group.name, group: true, show: true, label: Group,
+                      group_label: Group, show_label: Group}

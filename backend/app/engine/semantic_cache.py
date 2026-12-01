@@ -38,6 +38,7 @@ from typing import Any, Protocol
 import numpy as np
 import yaml
 
+from app.data.schema_config import field_spec, registry_fields
 from app.engine.grounding import NAMED, SYNONYMS, DateScan, date_fields_mentioned
 from app.nlu import placeholders as ph
 
@@ -47,9 +48,10 @@ TEMPLATE_DOC_VERSION = 2  # bump when the document/slot format changes: older do
 # v2 (2026-11-20): a synonym that only modifies an attribute ("current status") is no longer a {status} slot
 WRITE_TIMEOUT_S = 45.0  # background template writes: after the answer, may include a cold Atlas connect
 DATA_ACTIONS = {"count", "list", "breakdown", "aggregate", "lookup"}
-VOCAB_FIELDS = ("status", "care_type", "gender")
-NAME_FIELDS = ("facility", "primary_caregiver")
-DATE_FIELDS = ("admission_date", "created_date", "discharge_date")
+# the resident's own fields, from the collection registry: fixed values, names recorded in the data, dates
+VOCAB_FIELDS = tuple(n for n in registry_fields("resident", kinds=("value",), via=None) if field_spec(n).values)
+NAME_FIELDS = registry_fields("resident", kinds=("text",), via=None, group=True)
+DATE_FIELDS = registry_fields("resident", kinds=("date",))
 _PLACEHOLDER = re.compile(r"^resident_\d+$")
 _PLACEHOLDER_IN_TEXT = ph.ANY_IN_TEXT  # any typed placeholder (app/nlu/placeholders.py)
 _INT = re.compile(r"(?<![\w.])\d+(?![\w.])")

@@ -18,6 +18,7 @@ class CallerContext:
     facilities: frozenset[str] | None = None  # allowed resident facilityIds; None = unrestricted
     can_read_family: bool = True  # family members' names and relationships
     can_read_family_contacts: bool = True  # family members' phone and email (single-resident answers only)
+    timezone: str = "UTC"  # the facility's time zone: its days and local times (Settings.app_timezone)
 
     @classmethod
     def from_settings(cls, settings) -> "CallerContext":
@@ -26,6 +27,7 @@ class CallerContext:
             facilities=frozenset(ids) if ids is not None else None,
             can_read_family=settings.family_names_permitted,
             can_read_family_contacts=settings.family_names_permitted and settings.family_contacts_permitted,
+            timezone=settings.app_timezone,
         )
 
     def allows_facility(self, facility_id) -> bool:

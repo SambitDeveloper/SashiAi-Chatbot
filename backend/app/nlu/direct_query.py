@@ -16,7 +16,7 @@ from datetime import date
 from rapidfuzz import fuzz
 
 from app.nlu import placeholders as ph
-from app.nlu.grammar import parse_dates, parse_number_ranges
+from app.nlu.grammar import _MAX_INCL, _MAX_STRICT, _MIN_INCL, _MIN_STRICT, parse_dates, parse_number_ranges
 from app.nlu.intent_router import IntentScore
 from app.nlu.missing_values import MissingValueDetector
 from app.nlu.projection import ProjectionDetector, value_starts
@@ -549,3 +549,224 @@ class DirectQueryBuilder:
                     seen[w] = seen.get(w, 0) + 1
             words |= {w for w, n in seen.items() if n == 1}
         return words
+
+
+# ---------------------------------------------------------------------- registry collections (beds, transport ...)
+def _plural(word: str) -> set[str]:
+    return {word, word + "s", word[:-1] + "ies" if word.endswith("y") else word + "es"}
+
+
+_NUMBER = r"(\d+(?:\.\d+)?)"
+_COMPARISONS = [(words, key) for words, key in ((_MIN_STRICT, "above"), (_MIN_INCL, "min"), (_MAX_STRICT, "below"),
+                                                 (_MAX_INCL, "max"))]  # fmt: skip
+
+
+def _measures(low: str, spec, extra: dict | None = None) -> tuple[dict, str] | None:
+    """Number conditions on the collection's measured fields ("more than 40", "between 5 and 10 km", "under 2 hours"),
+    converted to each field's stored unit, and the text with them blanked out. The field is the one whose unit the
+    question writes, else the one whose words it uses, else the collection's only number field; None if unclear."""
+    fields = {n: f for n, f in spec.fields.items() if f.kind == "number" and f.filter}
+    if not fields:
+        return {}, low
+    unit_words = {u: (n, k) for n, f in fields.items() for u, k in f.units.items()}
+    unit_re = "|".join(sorted((re.escape(u) for u in unit_words), key=len, reverse=True))
+    tail = rf"\s*(?P<unit>{unit_re})?(?!\w)" if unit_re else r"(?!\w)"
+    named = [n for n, f in fields.items() if set(re.findall(r"[a-z]+", low)) & set(f.words)]
+    found: list[tuple[str | None, str, float, int, int]] = []  # (unit, key, value, start, end)
+    for m in re.finditer(rf"\bbetween\s+{_NUMBER}\s*(?P<u1>{unit_re})?\s+and\s+{_NUMBER}{tail}" if unit_re else
+                         rf"\bbetween\s+{_NUMBER}\s+and\s+{_NUMBER}(?!\w)", low):  # fmt: skip
+        unit = m.groupdict().get("unit") or m.groupdict().get("u1")
+        a, b = float(m.group(1)), float(m.group(3) if unit_re else m.group(2))
+        found += [(unit, "min", min(a, b), m.start(), m.end()), (unit, "max", max(a, b), m.start(), m.end())]
+    comparisons = [*_COMPARISONS, *((tuple(w), k) for k, w in (extra or {}).items() if w)]
+    for words, key in comparisons:
+        phrase = "|".join(sorted((re.escape(w) for w in words), key=len, reverse=True))
+        for m in re.finditer(rf"\b(?:{phrase})\s+(?:of\s+)?{_NUMBER}{tail}", low):
+            if not any(s <= m.start() < e for *_, s, e in found):
+                found.append((m.groupdict().get("unit"), key, float(m.group(1)), m.start(), m.end()))
+    mentions = sorted((m.start(), n) for n, f in fields.items() for w in f.words
+                      for m in re.finditer(rf"\b{re.escape(w)}\b", low))  # where each field is named
+    filters: dict[str, dict] = {}
+    for unit, key, value, start, end in found:
+        before = [n for pos, n in mentions if pos < start]
+        if unit:
+            name, factor = unit_words[unit]
+        elif before:  # "costing more than 40": the field named just before the number
+            name, factor = before[-1], 1.0
+        elif len(named) == 1 or len(fields) == 1:
+            name, factor = (named or list(fields))[0], 1.0
+        else:
+            return None  # which number is meant is not clear: the model decides
+        filters.setdefault(name, {})[key] = round(value * factor, 4)
+        low = low[:start] + " " * (end - start) + low[end:]
+    return filters, low
+
+
+def collection_plan(masked: str, spec, today: date, lang: dict, names: dict[str, dict[str, list[str]]],
+                    known: dict[str, list[str]] | None = None) -> dict | None:
+    """A query plan for a question about ONE registry collection read straight from the Care App, built only from
+    the registry (resident_schema.yaml `collections`: its words, fields, values and their aliases) and the language
+    config (intent_routes.yaml `direct.collections`) — or None when any word is not explained (the model decides,
+    with the collection's registry section). `masked` has people as resident_N / person_N; `names` maps each to the
+    names it may stand for, by kind (resident, staff)."""
+    low = masked.lower().replace("’", "'")
+    low = re.sub(r"\b([a-z])\.\s?([a-z])\b\.?", r"\1\2", low)  # "k.m" → "km", "a.m" → "am"
+    low = re.sub(r"\$\s?(\d+(?:\.\d+)?)", r"\1 $", low)  # "$40" → "40 $"
+    measured = _measures(low, spec, lang.get("comparison_words"))
+    if measured is None:
+        return None
+    filters, low = measured
+    filters = dict(filters)
+    date_field = spec.source.get("date_field")
+    for m in parse_dates(low, today, ahead=bool(spec.source.get("future_dates")), calendar=True):
+        if not date_field:
+            return None
+        rng = filters.setdefault(date_field, {})
+        for key, pick in (("start", max), ("end", min)):
+            if key in m.range:
+                rng[key] = pick(rng[key], m.range[key]) if key in rng else m.range[key]
+        low = low[: m.start] + " " * (m.end - m.start) + low[m.end :]
+    tokens = re.findall(ph.TOKEN + r"|[a-z]+|\d+", low.replace("-", " ").replace("'", " "))
+
+    phrases: dict[tuple[str, ...], tuple] = {}  # phrase → ("value", field, values) | ("missing", field, implied)
+    field_words: dict[str, str] = {}  # a word naming a field → the field
+    singular: set[str] = set()  # the field words as written in the registry (not plurals)
+    rows = {w for text in (spec.label, spec.one or "") for w in text.lower().split()}  # what the rows are called
+    for name, f in spec.fields.items():
+        for value, label in (f.values or {}).items() if f.filter and f.value_words else ():
+            for text in (value.replace("_", " "), label):
+                for form in _plural(text.lower()) if " " in text else (text.lower(),):  # "round trips"
+                    phrases.setdefault(tuple(form.split()), ("value", name, [value]))
+        for word, values in f.aliases.items():
+            phrases[tuple(word.lower().split())] = ("value", name, values)
+        for word, implied in f.missing_words.items():
+            phrases[tuple(word.lower().split())] = ("missing", name, implied)
+        for word in f.group_words:
+            phrases[(word.lower(),)] = ("group", name, None)
+        for word in (*f.words, *f.units) if f.kind == "number" else ():  # "price", "covered", "km": the field named
+            phrases.setdefault(tuple(word.lower().split()), ("field", name, None))
+        for text in (f.label, f.group_label, name.split("_", 1)[-1].replace("_", " ")):
+            if text and f.kind != "show":
+                for w in _plural(text.lower()):
+                    if " " in w:  # a field named in several words ("trip type"): a phrase
+                        phrases.setdefault(tuple(w.split()), ("field", name, None))
+                    elif w not in rows:  # "beds" names the rows, never the field labelled "Bed"
+                        field_words.setdefault(w, name)
+                        if w == text.lower():
+                            singular.add(w)
+    for name, values in (known or {}).items():  # values recorded in the data ("Hospital" for ride_destination)
+        for value in values:
+            key = tuple(re.findall(ph.TOKEN + r"|[a-z]+|\d+", value.lower()))
+            if key:
+                phrases.setdefault(key, ("value", name, [value]))
+    for word in spec.words:  # a collection named in several words ("care conference"): explained as a whole
+        if " " in word:
+            phrases.setdefault(tuple(word.lower().split()), ("noun", None, None))
+    words = {w for w in spec.words if " " not in w}
+    cfg = {k: set(v) for k, v in lang.items() if isinstance(v, list)}
+    for key in ("ranking_words", "percentage_words", "sum_words", "presence_words"):
+        cfg.setdefault(key, set())
+    ranking = bool(set(tokens) & cfg["ranking_words"])
+    percentage = bool(set(tokens) & cfg["percentage_words"])
+    group_by: list[str] = []
+    aggregate: dict | None = None
+    aggregate_words = {str(k): str(v) for k, v in (lang.get("aggregate_words") or {}).items()}
+    spoken = " ".join(tokens)  # a field named in one word or several ("travel time")
+    named_numbers = [n for n, f in spec.fields.items() if f.kind == "number"
+                     and any(re.search(rf"(?<![a-z]){re.escape(w)}(?![a-z])", spoken) for w in (*f.words, *f.units))]  # fmt: skip
+    negate = group_next = False
+    i = 0
+    while i < len(tokens):
+        hit = next(((n, phrases[tuple(tokens[i : i + n])]) for n in (3, 2, 1) if tuple(tokens[i : i + n]) in phrases), None)
+        w = tokens[i]
+        if hit and (not group_next or hit[1][0] == "field"):
+            n, (kind, name, extra) = hit
+            if kind == "noun":  # the collection's own name
+                pass
+            elif kind == "field":  # "by trip type" / "no trip type" / "have attachments" / just naming the field
+                if group_next:
+                    group_by.append(name)
+                elif negate:
+                    filters[name] = {"max": 0} if spec.fields[name].size else {"missing": True}  # "no attachments"
+                elif i and tokens[i - 1] in cfg["presence_words"]:
+                    filters[name] = {"above": 0} if spec.fields[name].size else {"missing": False}
+                group_next = False
+            elif kind == "value":
+                key = "exclude" if negate else "include"
+                cond = filters.setdefault(name, {})
+                cond[key] = list(dict.fromkeys([*cond.get(key, []), *extra]))
+            elif kind == "missing":
+                filters[name] = {"missing": True}
+                for other, values in (extra or {}).items():
+                    filters.setdefault(other, {"include": list(values)})
+            elif name not in group_by:
+                group_by.append(name)
+            negate, i = False, i + n
+            continue
+        if ph.is_placeholder(w):  # a person named in the question fills the field holding that kind of name
+            kinds = names.get(w) or {}
+            hits = [(n, [x for k in f.names_of for x in kinds.get(k) or [] if x])
+                    for n, f in spec.fields.items() if f.names_of]  # fmt: skip
+            hits = [(n, found) for n, found in hits if found]
+            if len(hits) > 1:  # e.g. a staff name: care team or host? the field the question names decides
+                said = [(n, found) for n, found in hits if any(re.search(rf"(?<![a-z]){re.escape(t.lower())}(?![a-z])", low)
+                                                              for t in (spec.fields[n].label, spec.fields[n].group_label) if t)]
+                hits = said if len(said) == 1 else hits
+            if len(hits) != 1:
+                return None  # nobody, or a name that may be a resident or a driver: the model decides
+            filters.setdefault(hits[0][0], {}).setdefault("include", []).extend(hits[0][1])
+        elif w in field_words and i and tokens[i - 1] in cfg["presence_words"] and not (group_next or negate):
+            f = spec.fields[field_words[w]]  # "with family": recorded; "have attachments": at least one
+            filters[field_words[w]] = {"above": 0} if f.size else {"missing": False}
+        elif w in field_words and (group_next or negate):
+            name = field_words[w]
+            if group_next:
+                group_by.append(name)
+            else:
+                filters[name] = {"missing": True}
+            group_next = negate = False
+        elif w in field_words and ranking and spec.fields[field_words[w]].group:  # "which resident has the most ..."
+            group_by.append(field_words[w])
+        elif w in field_words and spec.fields[field_words[w]].kind == "text" and i + 1 < len(tokens) and (
+                tokens[i + 1].isdigit()):  # "room 101"
+            filters.setdefault(field_words[w], {}).setdefault("include", []).append(tokens[i + 1])
+            i += 1
+        elif w in field_words and w not in singular and spec.fields[field_words[w]].group:
+            # a plural field word as the subject: "which drivers ..."
+            group_by.append(field_words[w])
+        elif w in aggregate_words and len(named_numbers) == 1:  # "average price", "total distance"
+            aggregate = {"op": aggregate_words[w], "field": named_numbers[0]}
+        elif w in cfg["group_words"]:
+            group_next = True
+        elif w in cfg["negation_words"]:
+            negate = True
+        elif not (w in words or w in cfg["list_words"] or w in cfg["count_words"] or w in cfg["filler_words"]
+                  or w in cfg["ranking_words"] or w in cfg["percentage_words"] or w in cfg["sum_words"]
+                  or w in cfg["presence_words"] or field_words.get(w) in filters):  # "did person_1 host": the field used
+            return None
+        i += 1
+    if negate or group_next:
+        return None  # a negation or "by" with nothing after it: not understood
+    if ranking and not group_by and "who" in tokens and spec.title and spec.fields[spec.title].group:
+        group_by.append(spec.title)  # "who sent the most messages": the rows' own name (the sender)
+    if ranking and not group_by:
+        return None  # "the most" of what: the model decides
+    if percentage and not group_by:  # "what percentage are round trips": the breakdown of that value's field
+        asked = [n for n, c in filters.items() if spec.fields[n].kind == "value" and c.get("include") and spec.fields[n].group]
+        if len(asked) != 1:
+            return None
+        group_by.append(asked[0])
+        filters.pop(asked[0])
+    if not aggregate and set(tokens) & cfg["sum_words"] and len(named_numbers) == 1 and named_numbers[0] not in filters:
+        aggregate = {"op": "sum", "field": named_numbers[0]}  # "how much did the rides cost"
+    plan: dict = {"action": "count", "entity": spec.entity, "filters": filters}
+    if aggregate:
+        plan.update(action="aggregate", aggregate=aggregate, **({"group_by": group_by[:2]} if group_by else {}))
+        return plan
+    if group_by:
+        plan.update(action="breakdown", group_by=list(dict.fromkeys(group_by))[:2])
+    elif set(tokens) & cfg["list_words"] and not set(tokens) & cfg["count_words"]:
+        plan["action"] = "list"
+        if date_field and spec.fields[date_field].sort:
+            plan["sort"] = {"field": date_field, "direction": "asc"}
+    return plan
