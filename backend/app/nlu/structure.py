@@ -24,8 +24,8 @@ Every part records whether it was determined, so a validator can refuse to accep
 import re
 from dataclasses import asdict, dataclass, field
 
-from app.data.schema_config import comparable_fields
 from app.nlu import placeholders as ph
+from app.schema.registry import comparable_fields
 
 _TOKEN = re.compile(ph.TOKEN + r"|[a-z]+(?:'[a-z]+)?|\d+|[,.?!;]")
 _PLACEHOLDER = re.compile(r"^resident_\d+$")

@@ -2,9 +2,9 @@
 entity index knows → one lookup plan (resident, staff member or family member) or a clarification whose options each
 name exactly one person. Plans use the ordinary QueryPlan and are executed and answered like every other plan."""
 
-from app.models.plan import QueryPlan
 from app.nlu.person_question import SHARED, PersonQuestion
 from app.nlu.vocabulary import EntityIndex
+from app.schema.plan import QueryPlan
 
 KIND_LABELS = {"residents": "resident", "staff": "staff member", "family": "family member"}
 _KIND_OF = {"residents": "resident", "staff": "staff", "family": "family"}
@@ -62,7 +62,7 @@ def plan_for(asked: PersonQuestion, kind: str, people: list[dict]) -> QueryPlan:
 def access_answer(asked: PersonQuestion, person: dict, permissions: list | None) -> dict:
     """"Can Jone access the transport calendar?": yes / no per section asked, for ONE staff member. Only the asked
     sections are answered (never the whole permission set, never write access)."""
-    from app.data.staff import can_access
+    from app.domain.staff import can_access
 
     label = person["name"] + (f" ({person['designation']})" if person.get("designation") else "")
     facts = []

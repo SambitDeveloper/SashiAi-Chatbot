@@ -10,9 +10,10 @@ from typing import Any
 
 import yaml
 
+from app.schema import INTENT_ROUTES_FILE, RESIDENT_SCHEMA_FILE
+
 _DIR = Path(__file__).resolve().parent
-_DATA = _DIR.parent / "data"
-_SOURCES = {"schema": _DATA / "resident_schema.yaml", "routes": _DATA / "intent_routes.yaml"}
+_SOURCES = {"schema": RESIDENT_SCHEMA_FILE, "routes": INTENT_ROUTES_FILE}
 
 
 def norm_module(name: Any) -> str:

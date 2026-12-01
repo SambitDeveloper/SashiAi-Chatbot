@@ -2,12 +2,12 @@ import copy
 
 import pytest
 
-from app.config import Settings
+from app.core.config import Settings
 from app.data.memory_repository import MemoryResidentRepository
 from app.engine.service import QueryService
-from app.nlu.prompt import conditions_to_filters
+from app.llm.prompt import conditions_to_filters
+from app.llm.translator import ModelUsage, Translation, TranslationRequest, TranslatorUnavailable
 from app.nlu.request_ir import request_ir_from_plan
-from app.nlu.translator import ModelUsage, Translation, TranslationRequest, TranslatorUnavailable
 
 TODAY = "2026-11-09"
 

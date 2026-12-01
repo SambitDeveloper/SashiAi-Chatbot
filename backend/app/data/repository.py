@@ -7,16 +7,16 @@ from datetime import UTC, datetime
 from itertools import product
 from typing import TYPE_CHECKING, Any, Protocol
 
-from app.data import text_match
-from app.data.relations import FAMILY_VIEW_FIELDS
-from app.data.schema_config import collection_of, identity_fields, is_missing, list_fields, registry_fields
-from app.data.staff import STAFF_RESIDENT_FIELDS
-from app.models.plan import Filters, GroupField, Sort
+from app.domain import text_match
+from app.domain.relations import FAMILY_VIEW_FIELDS
+from app.domain.staff import STAFF_RESIDENT_FIELDS
+from app.schema.plan import Filters, GroupField, Sort
+from app.schema.registry import collection_of, identity_fields, is_missing, list_fields, registry_fields
 
 if TYPE_CHECKING:
-    from app.data.schema_config import CollectionSpec
+    from app.schema.registry import CollectionSpec
 
-# Plan field name → field name in the resident view (app/data/resident_schema.yaml `fields`), from the registry
+# Plan field name → field name in the resident view (app/schema/resident_schema.yaml `fields`), from the registry
 FIELD_MAP: dict[str, str] = {
     n: f.view for n, f in collection_of("resident").fields.items() if f.view and (f.kind != "show" or f.via == "family")
 }
@@ -69,7 +69,7 @@ class Vocabulary:
     family_relations: list[str] = field(default_factory=list)  # normalised relation values (familymembers)
     # family members of live residents for the entity index: {id, name, rel, relation, residentId, facilityId}
     family_members: list[dict] = field(default_factory=list)
-    # every staff member who is a person (app/data/staff.py), any status: {name, designation, role, status}
+    # every staff member who is a person (app/domain/staff.py), any status: {name, designation, role, status}
     staff: list[dict] = field(default_factory=list)
 
 

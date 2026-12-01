@@ -22,9 +22,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.engine.describe import describe_filters
-from app.models.plan import QueryPlan
+from app.llm.translator import TranslatorUnavailable
 from app.nlu import placeholders as ph
-from app.nlu.translator import TranslatorUnavailable
+from app.schema.plan import QueryPlan
 
 log = logging.getLogger(__name__)
 

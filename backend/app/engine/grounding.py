@@ -19,18 +19,23 @@ from datetime import date as date_type
 
 from rapidfuzz import fuzz
 
-from app.data import text_match
-from app.data.relations import (
+from app.data.repository import FIELD_MAP
+from app.domain import text_match
+from app.domain.relations import (
     FAMILY_ATTRIBUTES,
     FAMILY_PLAN_FIELDS,
     FAMILY_SELECTORS,
     family_relation,
     plan_uses_family,
 )
-from app.data.repository import FIELD_MAP
-from app.data.schema_config import FILTER_KINDS, collection_of, output_fields, registry_fields, single_record_only
-from app.data.staff import staff_config
-from app.models.plan import (
+from app.domain.staff import staff_config
+from app.nlu.grammar import DateMatch, NumberMatch, parse_dates, parse_number_ranges
+from app.nlu.missing_values import MissingValueDetector
+from app.nlu.projection import ProjectionDetector, value_starts
+from app.nlu.references import ReferenceResolver
+from app.nlu.structure import QuestionStructure
+from app.nlu.vocabulary import _TITLE_WORDS, EntityIndex, MaskResult, _name_parts
+from app.schema.plan import (
     ALL_TEXT_MATCH_FIELDS,
     STAFF_RELATION_ATTRIBUTES,
     STAFF_RELATION_FIELDS,
@@ -38,12 +43,7 @@ from app.models.plan import (
     DateRange,
     QueryPlan,
 )
-from app.nlu.grammar import DateMatch, NumberMatch, parse_dates, parse_number_ranges
-from app.nlu.missing_values import MissingValueDetector
-from app.nlu.projection import ProjectionDetector, value_starts
-from app.nlu.references import ReferenceResolver
-from app.nlu.structure import QuestionStructure
-from app.nlu.vocabulary import _TITLE_WORDS, EntityIndex, MaskResult, _name_parts
+from app.schema.registry import FILTER_KINDS, collection_of, output_fields, registry_fields, single_record_only
 
 # Words that signal date language. If one is present but grammar.parse_dates resolved nothing around it, the
 # question uses a date form we do not resolve deterministically ("3 weeks ago", "between March and May").
@@ -256,7 +256,7 @@ def _check_structure(
     cue = next((target for words, target in SORT_CUES if any(_has(w, low) for w in words)), None)
     size = _list_size(low, scan)
     if cue:
-        from app.models.plan import Sort
+        from app.schema.plan import Sort
 
         if plan.sort is None or (plan.sort.field, plan.sort.direction) != cue:
             g.fixes.append(f"sort set to {cue[0]} {cue[1]}")

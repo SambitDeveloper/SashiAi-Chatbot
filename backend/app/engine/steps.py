@@ -13,12 +13,16 @@ Each step is logged exactly once per question: with its outcome (and how long it
 the remaining steps logged as skipped, so every query_id has the complete 01–19 trace.
 
 Privacy: the step lines carry only counts, categories, scores, codes and timings — never the question text, resident
-or staff names, or condition values (same rule as the rest of the logs: logging_setup.py).
+or staff names, or condition values (same rule as the rest of the logs: core/logging_setup.py).
 """
 
 import logging
 import time
 from typing import Any
+
+# Every module of the question pipeline (service.py and its stages) logs under this one name: log filters,
+# dashboards and tests select the pipeline's lines by it.
+PIPELINE_LOGGER = "app.engine.service"
 
 STEPS: tuple[str, ...] = (
     "receive_question",  # 01 the API hands the question to the pipeline

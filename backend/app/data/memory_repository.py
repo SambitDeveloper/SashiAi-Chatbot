@@ -5,8 +5,6 @@ from collections import Counter
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from app.data import scope
-from app.data.relations import FAMILY_VIEW_FIELDS, family_relation
 from app.data.repository import (
     FIELD_MAP,
     MISSING_GROUP,
@@ -21,11 +19,13 @@ from app.data.repository import (
     project,
     typed_order,
 )
-from app.data.schema_config import list_fields
-from app.data.staff import STAFF_RESIDENT_FIELDS, resident_part, staff_config, staff_matches, staff_part
-from app.models.plan import STAFF_FIELD_MAP, Filters, GroupField, Sort
+from app.domain import scope
+from app.domain.relations import FAMILY_VIEW_FIELDS, family_relation
+from app.domain.staff import STAFF_RESIDENT_FIELDS, resident_part, staff_config, staff_matches, staff_part
+from app.schema.plan import STAFF_FIELD_MAP, Filters, GroupField, Sort
+from app.schema.registry import list_fields
 
-# test data only: production always reads the Care App MongoDB (see app/main.py build_repository)
+# test data only: production always reads the Care App MongoDB (see app/bootstrap.py build_repository)
 SEED_FILE = Path(__file__).resolve().parents[2] / "tests" / "data" / "residents.json"
 FAMILY_FILE = SEED_FILE.with_name("familymembers.json")  # raw familymembers documents, keyed by residentId
 STAFF_FILE = SEED_FILE.with_name("staffs.json")  # raw staffs documents
@@ -58,7 +58,7 @@ class MemoryResidentRepository:
         if staff is None and records is None and STAFF_FILE.exists():
             staff = json.loads(STAFF_FILE.read_text(encoding="utf-8"))
         self._staff_raw: list[dict] = list(staff or [])
-        # the family relation's derived fields, by the same rules as the MongoDB view (app/data/relations.py); a
+        # the family relation's derived fields, by the same rules as the MongoDB view (app/domain/relations.py); a
         # family record whose resident does not exist (an orphan) is never attached to anyone
         rel = family_relation()
         if rel is not None:
@@ -74,7 +74,7 @@ class MemoryResidentRepository:
             self._family_rows = []
         self._attach_staff()
 
-    # ------------------------------------------------------------------ staff (app/data/staff.py rules)
+    # ------------------------------------------------------------------ staff (app/domain/staff.py rules)
     def _assigned(self, staff_raw: dict, resident: Resident) -> bool:
         """A resident's assigned staff: their assignedStaff keys (like MongoDB), or in the fixture the staff member
         whose name is the resident's caregiver, or who lists the resident in fixtureResidents."""
@@ -169,7 +169,7 @@ class MemoryResidentRepository:
         return None
 
     def _scoped(self) -> list[Resident]:
-        """The residents of the request's scope (facility and staff assignment, app/data/scope.py), like the MongoDB
+        """The residents of the request's scope (facility and staff assignment, app/domain/scope.py), like the MongoDB
         view's scope stage."""
         return [r for r in self._records if scope.record_in_scope(r)]
 

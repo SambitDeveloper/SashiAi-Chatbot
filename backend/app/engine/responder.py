@@ -3,9 +3,8 @@ comes from the database results, never from the language model."""
 
 from typing import Any
 
-from app.data.relations import FAMILY_VIEW_FIELDS
 from app.data.repository import Resident
-from app.data.schema_config import collection_of, output_fields, registry_fields
+from app.domain.relations import FAMILY_VIEW_FIELDS
 from app.engine.describe import (
     ATTRIBUTE_LABELS,
     CARE_TYPE_LABELS,
@@ -17,7 +16,8 @@ from app.engine.describe import (
     role_label,
 )
 from app.engine.executor import ExecutionData
-from app.models.plan import STAFF_FIELD_MAP, QueryPlan
+from app.schema.plan import STAFF_FIELD_MAP, QueryPlan
+from app.schema.registry import collection_of, output_fields, registry_fields
 
 HELP_OPTIONS = [
     {"label": "How many residents are active?", "query": "How many residents are active?"},

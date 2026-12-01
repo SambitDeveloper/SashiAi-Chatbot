@@ -11,7 +11,7 @@ from contextvars import ContextVar
 
 from app.auth.policy import AccessPolicy, access_policy
 from app.auth.principal import SYSTEM, Principal
-from app.models.plan import STAFF_ATTRIBUTES, STAFF_ENTITY_SET_FIELDS, STAFF_SORT_FIELDS, Filters, QueryPlan
+from app.schema.plan import STAFF_ATTRIBUTES, STAFF_ENTITY_SET_FIELDS, STAFF_SORT_FIELDS, Filters, QueryPlan
 
 _PRINCIPAL: ContextVar[Principal | None] = ContextVar("principal", default=None)
 # a staff plan's own fields (the rest of a staff plan are conditions on the staff member's assigned residents)

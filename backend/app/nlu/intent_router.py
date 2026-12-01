@@ -1,6 +1,6 @@
 """Intent scoring with Aurelio semantic-router (scoring and logging only; it does not change routing).
 
-Routes (kinds of question + example utterances) live in app/data/intent_routes.yaml, in semantic-router's own
+Routes (kinds of question + example utterances) live in app/schema/intent_routes.yaml, in semantic-router's own
 file format, so intents are added by editing that file — no code changes. The encoder is the same local
 bge-small model as the topic check (already on this server / in the Docker image): no API calls, no tokens.
 """
@@ -12,9 +12,11 @@ from pathlib import Path
 
 import yaml
 
+from app.schema import INTENT_ROUTES_FILE
+
 log = logging.getLogger(__name__)
 
-DEFAULT_ROUTES_FILE = Path(__file__).resolve().parents[1] / "data" / "intent_routes.yaml"
+DEFAULT_ROUTES_FILE = INTENT_ROUTES_FILE
 
 
 @dataclass

@@ -1,4 +1,4 @@
-"""The Care App's real `residents` collection, seen through app/data/resident_schema.yaml.
+"""The Care App's real `residents` collection, seen through app/schema/resident_schema.yaml.
 
 Every query is ONE MongoDB aggregation:  resident view (YAML)  →  the plan's filters  →  count / list / group / avg.
 The view does the soft-delete filter, the staff and facility joins, the field mapping and the field whitelist inside
@@ -14,8 +14,6 @@ from typing import Any
 
 import yaml
 
-from app.data import scope, text_match
-from app.data.relations import FAMILY_VIEW_FIELDS, family_relation, plan_uses_family
 from app.data.repository import (
     FIELD_MAP,
     MISSING_GROUP,
@@ -25,8 +23,9 @@ from app.data.repository import (
     Resident,
     Vocabulary,
 )
-from app.data.schema_config import identity_fields, list_fields, missing_markers
-from app.data.staff import (
+from app.domain import scope, text_match
+from app.domain.relations import FAMILY_VIEW_FIELDS, family_relation, plan_uses_family
+from app.domain.staff import (
     STAFF_RESIDENT_FIELDS,
     plan_uses_staff,
     resident_part,
@@ -34,9 +33,11 @@ from app.data.staff import (
     staff_mongo_filter,
     staff_part,
 )
-from app.models.plan import STAFF_FIELD_MAP, Filters, GroupField, Sort
+from app.schema import RESIDENT_SCHEMA_FILE
+from app.schema.plan import STAFF_FIELD_MAP, Filters, GroupField, Sort
+from app.schema.registry import identity_fields, list_fields, missing_markers
 
-SCHEMA_FILE = Path(__file__).with_name("resident_schema.yaml")
+SCHEMA_FILE = RESIDENT_SCHEMA_FILE
 MAX_ROWS = 5000
 
 
@@ -138,7 +139,7 @@ class ResidentView:
 
     @cached_property
     def stages_with_family(self) -> list[dict]:
-        """The view plus the `family` relation's join and derived fields (app/data/relations.py), no contact details."""
+        """The view plus the `family` relation's join and derived fields (app/domain/relations.py), no contact details."""
         return self._stages(True, contacts=False)
 
     @cached_property
@@ -147,9 +148,9 @@ class ResidentView:
         return self._stages(True, contacts=True)
 
     def stages_for(self, family: bool, contacts: bool = False, staff: bool = False) -> list[dict]:
-        """The view stages for one query, with the request's facility scope (app/data/scope.py) right after the base
+        """The view stages for one query, with the request's facility scope (app/domain/scope.py) right after the base
         match, so every count, list and lookup of the request is limited alike. `staff`: also join the resident's
-        assigned staff and primary physician (app/data/staff.py)."""
+        assigned staff and primary physician (app/domain/staff.py)."""
         if staff and staff_config() is not None:
             key = (family and family_relation() is not None, contacts, True)
             if key not in self._staff_variants:
@@ -424,7 +425,7 @@ class ViewRepository:
         return [{**m, "residentId": r["residentId"], "facilityId": r.get("facilityId")}
                 for r in rows for m in r.get("members") or []]  # fmt: skip
 
-    # ------------------------------------------------------------------ staff entity (app/data/staff.py)
+    # ------------------------------------------------------------------ staff entity (app/domain/staff.py)
     def _staff_pipeline(self, filters: Filters, *tail: dict, residents: bool = False, contacts: bool = False) -> list[dict]:
         """Staff view → the staff member's own conditions → (when needed) the assigned residents matching the plan's
         resident conditions → residentCount conditions. A staff member with resident conditions must have at least one

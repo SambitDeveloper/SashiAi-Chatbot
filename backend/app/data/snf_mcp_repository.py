@@ -28,6 +28,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._httpx_utils import create_mcp_http_client
 
 from app.auth.guard import plan_fields
+from app.core.stores import TTLCache
 from app.data.memory_repository import MemoryResidentRepository
 from app.data.repository import (
     FIELD_MAP,
@@ -40,9 +41,8 @@ from app.data.repository import (
     collection_row,
 )
 from app.data.resident_view import ViewRepository
-from app.data.staff import staff_config
-from app.engine.stores import TTLCache
-from app.models.plan import Filters
+from app.domain.staff import staff_config
+from app.schema.plan import Filters
 
 log = logging.getLogger(__name__)
 STAFF_TOOLS_FILE = Path(__file__).with_name("staff_tools.yaml")

@@ -10,7 +10,7 @@ from functools import lru_cache
 from app.auth.guard import AccessDenied
 from app.auth.policy import AccessPolicy, access_policy
 from app.auth.principal import Principal
-from app.models.plan import CARE_TYPES, STATUSES
+from app.schema.plan import CARE_TYPES, STATUSES
 
 
 @lru_cache

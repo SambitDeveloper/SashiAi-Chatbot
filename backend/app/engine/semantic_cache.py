@@ -32,15 +32,15 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
-from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
 import yaml
 
-from app.data.schema_config import field_spec, registry_fields
 from app.engine.grounding import NAMED, SYNONYMS, DateScan, date_fields_mentioned
 from app.nlu import placeholders as ph
+from app.schema import INTENT_ROUTES_FILE
+from app.schema.registry import field_spec, registry_fields
 
 log = logging.getLogger(__name__)
 
@@ -91,7 +91,7 @@ class Mention:
     value: Any
 
 
-_ROUTES_FILE = Path(__file__).resolve().parents[1] / "data" / "intent_routes.yaml"  # = intent_router.DEFAULT_ROUTES_FILE
+_ROUTES_FILE = INTENT_ROUTES_FILE
 
 
 @lru_cache
