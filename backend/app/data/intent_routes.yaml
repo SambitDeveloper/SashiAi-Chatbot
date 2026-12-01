@@ -261,6 +261,41 @@ direct:
     # future / scheduled events we do not model
     due, upcoming, next, scheduled, will
   ]
+  # Questions about a registry collection read straight from the Care App (beds, transport requests ...: resident_schema
+  # .yaml `collections`). Answered without the model when EVERY word is explained: a collection word, a field's value or
+  # word (registry), a date, or one of these; otherwise the model gets the collection's registry section.
+  collections:
+    list_words: [list, show, which, display, what, who, details, names, name]
+    count_words: [how, many, number, count, total, much]
+    group_words: [by, per, each, wise, breakdown, across]
+    negation_words: ["no", "not", without, "non", except, excluding]
+    # comparisons besides the general ones (app/nlu/grammar.py: more than, over, at least, under, at most ...)
+    comparison_words: {above: [longer than, further than, farther than, costlier than, more expensive than, beyond],
+                       below: [shorter than, cheaper than, less expensive than, within], min: [], max: []}
+    # "conferences with family": the field named next is recorded (its negation, "without family", is not)
+    presence_words: [with, having, including, have, has, had, contain, contains, containing]
+    # "which resident has the most rides": a breakdown by the field named (largest first)
+    ranking_words: [most, least, fewest, top, highest number, lowest number, maximum number, busiest]
+    # "what percentage of rides are round trips": a breakdown by that value's field (the share of each value)
+    percentage_words: [percentage, percent, proportion, share, ratio, fraction]
+    # "how much did the rides cost": the total of the one number field named
+    sum_words: [much]
+    # a number field's average / lowest / highest / total ("average price", "total distance")
+    aggregate_words: {average: avg, avg: avg, mean: avg, typical: avg, lowest: min, minimum: min, cheapest: min,
+                      shortest: min, highest: max, maximum: max, longest: max, costliest: max, total: sum, sum: sum,
+                      overall: sum, combined: sum}
+    filler_words: [certified, certification, status, summary, overview, left, remaining, out, still, going, scheduled,
+                   schedule, booked, booking, bookings, request, requests, appointment, appointments, has, have, had,
+                   their, his, her, time, times, but, it, be, being, those, these, them, there, today, us, our, are,
+                   is, the, a, an, of, in, "on", at, to, for, with, and, or, me, give, tell, please, can, you, i, see,
+                   get, all, any, current, currently, right, now, facility, info, information, about, so, far, s,
+                   do, does, did, was, were, been, how, set, up, made, created, cover, covered, rate, happened,
+                   happen, happens, took, place, month, months, year, years, day, days, which, than, more, less,
+                   much, value, values, number, numbers, spent, spend, that, cost, costs, long, longer, shorter,
+                   cheaper, costlier, expensive, recorded, record, records, entered, listed, given, went, go, goes,
+                   gone, assigned, attend, attends, attended, attending, invited, involving, involved, include,
+                   includes, included, hosted, held, organized, organised, from, to, sent, send, sends, sending,
+                   wrote, written, write, writes, received, receive, receives, got, posted, between]
   filler_words: [
     a, an, the, is, are, was, were, be, of, in, "on", at, to, for, by, with, and, or, me, my, we, our, us, you, i,
     please, kindly, can, could, would, tell, show, give, list, display, find, get, see, what, which, who, whom,

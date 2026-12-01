@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pydantic import ValidationError
 
 from app.data.relations import FAMILY_ATTRIBUTES, FAMILY_PLAN_FIELDS, family_relation
+from app.data.schema_config import collection_of, entities
 from app.data.staff import staff_config
 from app.engine.caller import current_caller
 from app.models.plan import QueryPlan, canonical_field
@@ -83,6 +84,9 @@ def resolve_plan(raw: dict, index: EntityIndex, mask: MaskResult, question: str)
         )
     plan["filters"] = {canonical_field(k): v for k, v in plan["filters"].items() if v not in ({}, [], None)}
     unknown: list[str] = []
+    problem = _named_people(plan, index, mask)  # registry fields holding resident / staff names
+    if problem is not None:
+        return problem
 
     # ---------------------------------------------------------------- family members as people (family_N / person_N)
     caller = current_caller()
@@ -310,6 +314,52 @@ def _placeholders_written(plan: dict) -> set[str]:
     if isinstance(lookup, dict):  # a person looked up as a resident or as a staff member is used
         out |= {str(v).lower() for k in ("staff", "residents") for v in lookup.get(k) or [] if ph.is_placeholder(str(v))}
     return out
+
+
+def people_named(mask: MaskResult, index: EntityIndex | None) -> dict[str, dict[str, list[str]]]:
+    """Every placeholder of the question → the names it may stand for, by kind ("resident", "staff"): resident_N from
+    the masked residents, person_N from the people the model sees as placeholders (staff names among them)."""
+    out: dict[str, dict[str, list[str]]] = {}
+    for key, ids in (getattr(mask, "placeholders", {}) or {}).items():
+        out[key] = {"resident": [index.display_by_id.get(i, "") for i in ids if index] or []}
+    for key, members in (getattr(mask, "family", {}) or {}).items():  # family_N → the family members it may be
+        out[key] = {"family": [m.get("name", "") for m in members if isinstance(m, dict)]}
+    persons = {**(getattr(mask, "persons", {}) or {}), **(getattr(mask, "model_persons", {}) or {})}
+    for key, kinds in persons.items():
+        residents = [index.display_by_id.get(i, i) if index else i for i in kinds.get("residents") or []]
+        family = [m.get("name", "") if isinstance(m, dict) else str(m) for m in kinds.get("family") or []]
+        out[key] = {"staff": list(kinds.get("staff") or []), "resident": residents, "family": family}
+    return out
+
+
+def _named_people(plan: dict, index: EntityIndex, mask: MaskResult) -> ResolveOutcome | None:
+    """A registry collection's fields that hold people's names (`names_of`: ride_resident, ride_driver ...): the model
+    writes resident_N / person_N there; they become the names they stand for (the model never sees a name)."""
+    entity = plan.get("entity")
+    if entity in (None, "resident", "staff") or entity not in entities():
+        return None
+    spec, named = collection_of(entity), None
+    for name, f in spec.fields.items():
+        cond = plan["filters"].get(name)
+        if not f.names_of or not isinstance(cond, dict):
+            continue
+        named = named if named is not None else people_named(mask, index)
+        for bucket in ("include", "exclude"):
+            values: list[str] = []
+            for text in cond.get(bucket) or []:
+                key = str(text).lower()
+                if not ph.is_placeholder(key):
+                    values.append(text)
+                    continue
+                found = [n for k in f.names_of for n in (named.get(key) or {}).get(k) or [] if n]
+                if not found:
+                    who = mask.entity_originals.get(key, key) if hasattr(mask, "entity_originals") else key
+                    return ResolveOutcome(_clarify(f'I couldn\'t find "{who}" as a {" or ".join(f.names_of)} for {spec.label}.'),
+                                          problem="unknown")  # fmt: skip
+                values.extend(found)
+            if values:
+                cond[bucket] = list(dict.fromkeys(values))
+    return None
 
 
 def _person(mask: MaskResult, key: str) -> dict:

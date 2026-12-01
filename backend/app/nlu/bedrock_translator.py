@@ -194,11 +194,17 @@ class BedrockTranslator:
 
     async def complete_text(self, messages: list[dict], max_tokens: int, timeout: float) -> str:
         """Free-text completion for answer phrasing (engine/phraser.py). Raises TranslatorUnavailable on any failure."""
-        data, _ms = await self._post(self._body(messages, max_tokens), timeout)
+        return (await self.complete_with_usage(messages, max_tokens, timeout))[0]
+
+    async def complete_with_usage(self, messages: list[dict], max_tokens: int, timeout: float) -> tuple[str, ModelUsage]:
+        """`complete_text` plus the call's token usage (the bed-question model step reports its tokens)."""
+        data, ms = await self._post(self._body(messages, max_tokens), timeout)
         choice = (data.get("choices") or [{}])[0]
         if choice.get("finish_reason") == "length":
             raise TranslatorUnavailable("max_tokens")
-        return (choice.get("message") or {}).get("content") or ""
+        u = data.get("usage") or {}
+        usage = ModelUsage(1, u.get("prompt_tokens", 0) or 0, u.get("completion_tokens", 0) or 0, ms)
+        return (choice.get("message") or {}).get("content") or "", usage
 
 
 def _http_reason(response: httpx.Response) -> str:

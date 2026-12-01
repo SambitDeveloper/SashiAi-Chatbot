@@ -3,6 +3,7 @@
 import json
 from collections import Counter
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from app.data import scope
 from app.data.relations import FAMILY_VIEW_FIELDS, family_relation
@@ -13,6 +14,7 @@ from app.data.repository import (
     GroupRow,
     Resident,
     Vocabulary,
+    collection_row,
     group_keys,
     matches,
     numeric,
@@ -35,6 +37,19 @@ def _names(value) -> list[str]:
 
 class MemoryResidentRepository:
     name = "memory"
+    # registry collections read straight from the Care App, for tests: collection name → its documents, as the Care
+    # App stores them (joined relations under their names)
+    collection_documents: dict[str, list[dict]] = {}
+
+    async def collection_rows(self, spec, days, timezone: str, fields=None) -> tuple[list[dict], str | None]:
+        """A registry collection's rows (the plan's own conditions are applied by the executor, days included)."""
+        tz = ZoneInfo(timezone)
+        return [collection_row(spec, d, tz) for d in self.collection_documents.get(spec.name, [])], None
+
+    async def collection_values(self, spec) -> dict[str, list[str]]:
+        """The values recorded in a registry collection's `vocabulary` text fields."""
+        rows, _ = await self.collection_rows(spec, None, "UTC")
+        return {n: sorted({r[n] for r in rows if isinstance(r.get(n), str)}) for n, f in spec.fields.items() if f.vocabulary}
 
     def __init__(self, records: list[Resident] | None = None, family: list[dict] | None = None, staff: list[dict] | None = None):
         self._records = records if records is not None else json.loads(SEED_FILE.read_text(encoding="utf-8"))

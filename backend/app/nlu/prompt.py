@@ -10,6 +10,7 @@ changes, so llama.cpp can keep the system prompt + examples in its prompt (KV) c
 
 import json
 
+from app.data.schema_config import collection_of, collections, registry_fields
 from app.models.plan import canonical_field
 from app.nlu.request_ir import ATTRIBUTES as ATTRIBUTES_IR
 from app.nlu.request_ir import CONDITION_FIELDS as CONDITION_FIELDS_IR
@@ -41,9 +42,12 @@ _IR_SCHEMA = RequestIR.model_json_schema()
 _IR_REQUIRED = [k for k in _IR_SCHEMA["properties"] if k in _IR_SCHEMA.get("required", [])]
 GRAMMAR_KEY_ORDER = _IR_REQUIRED + [k for k in _IR_SCHEMA["properties"] if k not in _IR_REQUIRED]
 ATTRIBUTES = list(ATTRIBUTES_IR)
-# staff fields are described in their own section (Bedrock prompt only); the resident tables stay as they were
-_STAFF_PREFIX = "staff_"
-RESIDENT_CONDITION_FIELDS = [n for n in CONDITION_FIELDS if not n.startswith(_STAFF_PREFIX)]
+# The resident tables list the residents collection's fields (and its family relation); staff fields and every other
+# collection have their own section (registry: resident_schema.yaml `collections`)
+_RESIDENTS = collection_of("resident").fields
+RESIDENT_CONDITION_FIELDS = [n for n in CONDITION_FIELDS if n in _RESIDENTS and _RESIDENTS[n].via != "staff"]
+STAFF_CONDITION_FIELDS = [n for n in CONDITION_FIELDS
+                          if n in collection_of("staff").fields or (n in _RESIDENTS and _RESIDENTS[n].via == "staff")]
 
 
 def _family_rules(ctx: SchemaContext) -> str:
@@ -79,9 +83,8 @@ def _staff_rules() -> str:
     the compiler; role words are mapped to roles by the backend (resident_schema.yaml), never by the model."""
     from app.models.plan import STAFF_ATTRIBUTES, STAFF_GROUP_FIELDS, STAFF_SINGLE_RECORD, STAFF_SORT_FIELDS
 
-    staff_fields = [n for n in CONDITION_FIELDS if n.startswith(_STAFF_PREFIX)]
     ops: dict[tuple[str, ...], list[str]] = {}
-    for name in staff_fields:
+    for name in STAFF_CONDITION_FIELDS:
         ops.setdefault(operators_for(name), []).append(name)
     shown = [a for a in STAFF_ATTRIBUTES if a not in STAFF_SINGLE_RECORD]
     return (
@@ -116,6 +119,45 @@ def _staff_rules() -> str:
     )
 
 
+def _collection_rules(names: tuple[str, ...]) -> str:
+    """One section per registry collection the question names (beds, transport requests ...), generated from the
+    registry alone: what the rows are, each field with its operators and values, and what can be grouped, sorted and
+    shown. Nothing here is written for one collection."""
+    out = []
+    for name in names:
+        c = collections()[name]
+        conds = [n for n, f in c.fields.items() if f.filter]
+        ops: dict[tuple[str, ...], list[str]] = {}
+        for n in conds:
+            ops.setdefault(operators_for(n), []).append(n)
+        values = [f"{n}: {' | '.join(f.values)}" for n, f in c.fields.items() if f.filter and f.values]
+        texts = [n for n, f in c.fields.items() if f.kind == "text"]
+        dates = [n for n, f in c.fields.items() if f.kind == "date"]
+        numbers = []
+        for n, f in c.fields.items():
+            if f.kind == "number" and f.unit:
+                factors = {k: u for u, k in reversed(list(f.units.items())) if k != 1}  # one word per factor
+                numbers.append(f"{n} in {f.unit}" + (f" ({', '.join(f'1 {u} = {k:g} {f.unit}' for k, u in factors.items())})"
+                                                     if factors else ""))  # fmt: skip
+        measured = [n for n, f in c.fields.items() if f.kind == "number"]
+        out.append(
+            f"\n- {c.label.capitalize()} ({', '.join(c.words)}): when the rows are {c.label}, add \"entity\": \"{c.entity}\""
+            " right after \"action\" and use ONLY these fields. Fields: "
+            + "; ".join(f"{', '.join(names_)}: {' | '.join(o)}" for o, names_ in ops.items()) + "."
+            + (f" Values: {'; '.join(values)}." if values else "")
+            + (f" {', '.join(texts)}: eq the text exactly as written (\"to the hospital\" = eq \"hospital\"); starts_with /"
+               " contains only when the question says starts with / contains." if texts else "")
+            + (f" {', '.join(dates)}: a day or range (copy the Dates line)." if dates else "")
+            + (f" Numbers: {'; '.join(numbers)}; convert other units to these, \"more than 40\" = gt 40; aggregate"
+               f" avg | min | max on {', '.join(measured)}." if numbers else "")
+            + f"\n  group_by: {', '.join(registry_fields(c.entity, group=True))} · sort: "
+            + f"{', '.join(registry_fields(c.entity, sort=True)) or 'none'} · projection: "
+            + f"{', '.join(registry_fields(c.entity, show=True))}. Their count, a list, or a breakdown (with percentages)"
+            " is computed from the data; a question needing anything else is unsupported."
+        )
+    return "".join(out)
+
+
 def _operator_rules(full: bool) -> str:
     """Predicate operators, generated from the compiler's definitions (request_ir.operators_for).
 
@@ -136,6 +178,12 @@ def _operator_rules(full: bool) -> str:
         "in unsupported."
     )
     return "\n".join(lines)
+
+
+def _subjects(ctx: SchemaContext) -> str:
+    """What the question may be about: residents, plus the registry collections it names (the prompt of a resident
+    question stays exactly the same, and so stays in the prompt cache)."""
+    return " or ".join(["residents", *(collections()[n].label for n in ctx.collections)])
 
 
 def build_system_prompt(ctx: SchemaContext, operator_table: bool = False) -> str:
@@ -163,7 +211,7 @@ Actions:
   never invent resident placeholders or look up a resident when none is named.
 - clarify: the question is missing something essential; ask one short question in message.
 - unsupported: needs data not listed above (diagnosis, medication, diet, billing, visitors ...) or is not about \
-residents; give a short reason in message.
+{_subjects(ctx)}; give a short reason in message.
 - help: greetings, thanks, what can you do.
 
 RequestIR fields:
@@ -172,7 +220,7 @@ RequestIR fields:
 - action/action_status/action_evidence: operation, its status, and exact supporting quote.
 - where: predicate/and/or/not/relationship AST. Every node has status (supported, ambiguous, unsupported, unresolved)
   and exact evidence. Predicates use field/operator/value. Relationship nodes use relation/target and are rejected.
-{_operator_rules(operator_table)}{_family_rules(ctx) if operator_table and ctx.family_rules else ''}{_staff_rules() if operator_table and ctx.staff_rules else ''}
+{_operator_rules(operator_table)}{_family_rules(ctx) if operator_table and ctx.family_rules else ''}{_staff_rules() if operator_table and ctx.staff_rules else ''}{_collection_rules(ctx.collections)}
 - group_by and projection: arrays of {{field, status, evidence}}; grouping is not filtering. Projection is what to SHOW,
   separate from where (for example "show room numbers" is projection, not a room filter).
 - aggregate, sort, limit, lookup: each has status and exact evidence.

@@ -112,11 +112,17 @@ def _iso(d: date) -> str:
 
 
 # ----------------------------------------------------------------------------- date parsing
-def parse_dates(text: str, today: date) -> list[DateMatch]:
-    """Every date expression in `text`, resolved against `today`. Non-overlapping, left to right."""
+def parse_dates(text: str, today: date, ahead: bool = False, calendar: bool = False) -> list[DateMatch]:
+    """Every date expression in `text`, resolved against `today`. Non-overlapping, left to right.
+
+    calendar=True (every registry collection: rides, conferences, messages ...): tomorrow, this / next / last calendar
+    week, next month and "upcoming" are understood. ahead=True (records that are scheduled, `future_dates`) also
+    reads a day or month written without a year as the nearest one. Without either every rule reads as before
+    (resident dates lie in the past)."""
     low = text.lower()
     matches: list[DateMatch] = []
     taken: list[tuple[int, int]] = []
+    year_of = _nearest_year if ahead else _resolve_year
 
     def free(start: int, end: int) -> bool:
         return not any(start < te and ts < end for ts, te in taken)
@@ -134,7 +140,7 @@ def parse_dates(text: str, today: date) -> list[DateMatch]:
         a = _POINT_RE.match(low, m.end())
         joiner = _RANGE_JOIN_RE.match(low, a.end()) if a else None
         b = _POINT_RE.match(low, joiner.end()) if joiner else None
-        pa, pb = (_point(a, today), _point(b, today)) if b else (None, None)
+        pa, pb = (_point(a, today, year_of), _point(b, today, year_of)) if b else (None, None)
         if pa and pb and pa[0] <= pb[1]:
             add(m.start(), b.end(), {"start": _iso(pa[0]), "end": _iso(pb[1])})
 
@@ -142,7 +148,7 @@ def parse_dates(text: str, today: date) -> list[DateMatch]:
     # day; "before" ends the day before the period starts, "after" starts the day after it ends.
     for m in _COMPARISON_RE.finditer(low):
         word = " ".join(m.group(1).split())
-        point = _point(m, today)
+        point = _point(m, today, year_of)
         if not point:
             continue
         lo, hi = point
@@ -158,7 +164,7 @@ def parse_dates(text: str, today: date) -> list[DateMatch]:
     # a single day written out ("on august 1, 2026", "1st of june") is that one day
     for m in _POINT_RE.finditer(low):
         if m.group("d1") or m.group("d2"):
-            point = _point(m, today)
+            point = _point(m, today, year_of)
             if point:
                 add(m.start(), m.end(), {"start": _iso(point[0]), "end": _iso(point[1])})
 
@@ -177,8 +183,23 @@ def parse_dates(text: str, today: date) -> list[DateMatch]:
     month_re = r"\b(" + "|".join(sorted(_MONTHS, key=len, reverse=True)) + r")\b(?:\s+(?:of\s+)?(this year|last year|previous year|\d{4}))?"
     for m in re.finditer(month_re, low):
         month = _MONTHS[m.group(1)]
-        year = _resolve_year(m.group(2), month, today)
+        year = year_of(m.group(2), month, today)
         add(m.start(), m.end(), _whole_month(year, month))
+
+    if ahead or calendar:  # calendar weeks, tomorrow, next periods, from today on
+        monday = date.fromordinal(today.toordinal() - today.weekday())
+        weeks = {"this": 0, "current": 0, "next": 7, "last": -7, "previous": -7, "prior": -7}
+        for m in re.finditer(r"\b(this|current|next|last|previous|prior)\s+week\b", low):
+            start = date.fromordinal(monday.toordinal() + weeks[m.group(1)])
+            add(m.start(), m.end(), {"start": _iso(start), "end": _iso(date.fromordinal(start.toordinal() + 6))})
+        for m in re.finditer(r"\btomorrow\b", low):
+            d = date.fromordinal(today.toordinal() + 1)
+            add(m.start(), m.end(), {"start": _iso(d), "end": _iso(d)})
+        for m in re.finditer(r"\bnext\s+month\b", low):
+            nxt = _shift_months(today.replace(day=1), 1)
+            add(m.start(), m.end(), _whole_month(nxt.year, nxt.month))
+        for m in re.finditer(r"\b(?:upcoming|from now on|from today on|in the future|future)\b", low):
+            add(m.start(), m.end(), {"start": _iso(today)})
 
     # this month / this year  (current whole period)
     for m in re.finditer(r"\b(?:this|current)\s+(month|year)\b", low):
@@ -221,6 +242,14 @@ def parse_dates(text: str, today: date) -> list[DateMatch]:
     return matches
 
 
+def _nearest_year(suffix: str | None, month: int, today: date) -> int:
+    """For scheduled records: a month without a year is the nearest one (December on Nov 30 = this December)."""
+    if suffix not in (None, ""):
+        return _resolve_year(suffix, month, today)
+    return min((today.year - 1, today.year, today.year + 1),
+               key=lambda y: abs((date(y, month, 15) - today).days))  # fmt: skip
+
+
 def _resolve_year(suffix: str | None, month: int, today: date) -> int:
     if suffix in (None, ""):
         # most recent occurrence not in the future: this year if the month has started, else last year
@@ -232,9 +261,10 @@ def _resolve_year(suffix: str | None, month: int, today: date) -> int:
     return int(suffix)
 
 
-def _point(m: re.Match, today: date) -> tuple[date, date] | None:
+def _point(m: re.Match, today: date, year_of=None) -> tuple[date, date] | None:
     """The (first day, last day) of the date point matched by _POINT: one day for an ISO or day date, the whole
     month or year otherwise. None when the numbers are not a real date."""
+    year_of = year_of or _resolve_year
     g = m.groupdict()
     try:
         if g["iso"]:
@@ -243,12 +273,12 @@ def _point(m: re.Match, today: date) -> tuple[date, date] | None:
         for mk, dk, yk in (("m1", "d1", "y1"), ("m2", "d2", "y2")):
             if g[mk] and g[dk]:
                 month = _MONTHS[g[mk]]
-                year = int(g[yk]) if g[yk] else _resolve_year(None, month, today)
+                year = int(g[yk]) if g[yk] else year_of(None, month, today)
                 d = date(year, month, int(g[dk]))
                 return d, d
         if g["m3"]:
             month = _MONTHS[g["m3"]]
-            rng = _whole_month(_resolve_year(g["y3"], month, today), month)
+            rng = _whole_month(year_of(g["y3"], month, today), month)
             return date.fromisoformat(rng["start"]), date.fromisoformat(rng["end"])
         if g["y4"] and 1900 <= int(g["y4"]) <= today.year + 1:
             return date(int(g["y4"]), 1, 1), date(int(g["y4"]), 12, 31)

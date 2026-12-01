@@ -1,6 +1,7 @@
 """Runs a validated QueryPlan against the repository. Pure data access: no wording, no guessing."""
 
 from dataclasses import dataclass, field
+from datetime import date
 from itertools import product
 
 from app.auth.guard import check_plan as authorize_plan
@@ -17,8 +18,12 @@ from app.data.repository import (
     list_view,
     matches,
     project,
+    row_groups,
+    row_keys,
+    row_matches,
+    row_sort,
 )
-from app.data.schema_config import output_fields
+from app.data.schema_config import collection_of, output_fields
 from app.data.staff import staff_matches
 from app.engine.caller import current_caller
 from app.models.plan import STAFF_FIELD_MAP, Filters, QueryPlan
@@ -41,6 +46,10 @@ class ExecutionData:
     aggregate_value: float | None = None
     looked_up: list[Resident] | None = None
     checks: list[bool] | None = None  # lookup + filters → does each resident satisfy the filters?
+    # registry collections read straight from the Care App (beds, transport requests ...): their rows; the scope the
+    # caller's data source covers ("upcoming" when a staff tool returns upcoming records only); the data's as-of time
+    collection_scope: str | None = None
+    collection_as_of: str | None = None
     # staff plans (plan.entity == "staff"): staff rows instead of resident rows
     staff_rows: list[dict] | None = None
     staff_default_active: bool = False  # no staff_status condition was given: active staff only
@@ -61,6 +70,8 @@ async def execute(plan: QueryPlan, repo: ResidentRepository) -> ExecutionData:
     # C (app/auth/guard.py): every plan — fast path, template, follow-up, model — needs only what the caller may read;
     # raises AccessDenied. The rows themselves are limited by the request's row scope (app/data/scope.py).
     authorize_plan(plan)
+    if plan.entity not in (None, "resident", "staff"):  # a registry collection: its reader picks the caller's source
+        return await _execute_collection(plan, repo)
     if hasattr(repo, "for_plan"):  # snf_mcp: admins → run_query; staff → the API tool for this plan (or not supported)
         repo = await repo.for_plan(plan)
     if plan.entity == "staff":
@@ -160,6 +171,50 @@ def _staff_selected(member: dict, select: dict) -> bool:
         if cond.has_text_match and not staff_matches(member, Filters(**{name: cond})):
             return False
     return True
+
+
+def _days(plan: QueryPlan, spec) -> tuple[date | None, date | None] | None:
+    """The days the plan asks about, on the collection's date field (pushed down to the data source), or None."""
+    name = spec.source.get("date_field")
+    cond = getattr(plan.filters, name, None) if name else None
+    if cond is None or not cond.has_range:
+        return None
+    return cond.start, cond.end
+
+
+async def _execute_collection(plan: QueryPlan, repo: ResidentRepository) -> ExecutionData:
+    """A plan about a registry collection read straight from the Care App (resident_schema.yaml `collections` with a
+    `source`): the rows from the caller's data source (snf_mcp run_query for admins, the staff API tool for staff),
+    then the plan's conditions, grouping and sorting, all as the registry defines the fields."""
+    spec = collection_of(plan.entity)
+    used = {n for n in type(plan.filters).model_fields if getattr(plan.filters, n) is not None}
+    used |= {*(plan.group_by or []), *plan.output_fields, *([plan.sort.field] if plan.sort else []),
+             *([plan.aggregate.field] if plan.aggregate else [])}  # fmt: skip
+    rows, scope = await repo.collection_rows(spec, _days(plan, spec), current_caller().timezone, fields=used)
+    hit = [r for r in rows if row_matches(r, plan.filters, spec)]
+    stamps = [r["_as_of"] for r in rows if r.get("_as_of")]
+    data = ExecutionData(total=len(rows), matched=len(hit), collection_scope=scope,
+                         collection_as_of=max(stamps) if stamps else None)  # fmt: skip
+    if plan.action == "breakdown":
+        data.groups = row_groups(hit, plan.group_by)
+    elif plan.action == "list":
+        data.rows = row_sort(hit, plan.sort)[: plan.limit or 100]
+    elif plan.action == "aggregate":
+        name = plan.aggregate.field
+        op = {"avg": lambda v: sum(v) / len(v), "min": min, "max": max, "sum": sum}[plan.aggregate.op]
+
+        def value(rows: list[dict]) -> tuple[float | None, int]:
+            nums = [r[name] for r in rows if isinstance(r.get(name), int | float) and not isinstance(r.get(name), bool)]
+            return (round(op(nums), 2) if nums else None), len(nums)
+
+        data.aggregate_value = value(hit)[0]
+        if plan.group_by:  # "average price by driver": one value per group, largest group first
+            data.group_values = []
+            for g in row_groups(hit, plan.group_by):
+                members = [r for r in hit if g.key in row_keys(r, plan.group_by)]
+                v, n = value(members)
+                data.group_values.append(GroupAggregateRow(g.key, g.count, v, n))
+    return data
 
 
 async def _execute_staff(plan: QueryPlan, repo: ResidentRepository) -> ExecutionData:

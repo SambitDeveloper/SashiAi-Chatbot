@@ -50,6 +50,10 @@ export type QueryCategory =
   | 'OUT_OF_POLICY'
   | 'NOT_SUPPORTED'
   | 'BED_QUERY'
+  | 'TRANSPORT_QUERY'
+  | 'CARE_CONFERENCE_QUERY'
+  | 'CONVERSATION_QUERY'
+  | 'MESSAGE_QUERY'
   | 'AMBIGUOUS_QUERY';
 
 /** How the plan was produced: by the local Qwen model ('llm'), the deterministic planner ('direct'), the plan cache, or not at all. */
@@ -107,7 +111,7 @@ export interface ExtractedParameters {
 export interface PolicyCheckResult {
   passed: boolean;
   violationReason?: string;
-  policyCategory?: 'RESIDENT_INTENT' | 'STAFF_INTENT' | 'PROMPT_INJECTION' | 'OUT_OF_SCOPE' | 'SYSTEM_PROBING' | 'ACCESS_DENIED' | 'NOT_SUPPORTED' | 'BED_INTENT';
+  policyCategory?: 'RESIDENT_INTENT' | 'STAFF_INTENT' | 'PROMPT_INJECTION' | 'OUT_OF_SCOPE' | 'SYSTEM_PROBING' | 'ACCESS_DENIED' | 'NOT_SUPPORTED' | 'BED_INTENT' | 'TRANSPORT_INTENT' | 'CARE_CONFERENCE_INTENT' | 'CONVERSATION_INTENT' | 'MESSAGE_INTENT';
   suggestedAction?: string;
 }
 

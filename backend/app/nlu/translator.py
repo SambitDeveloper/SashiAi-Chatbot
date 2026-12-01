@@ -47,6 +47,9 @@ class SchemaContext:
     # which relation sections the detailed (Bedrock) prompt carries: only what the question can need (prompt tokens)
     family_rules: bool = True
     staff_rules: bool = True
+    # registry collections read straight from the Care App (beds, transport requests ...) whose section the prompt
+    # carries: only those the question names (resident_schema.yaml `collections.<name>.words`)
+    collections: tuple[str, ...] = ()
 
 
 @dataclass

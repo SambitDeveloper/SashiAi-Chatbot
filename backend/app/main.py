@@ -19,7 +19,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api.routes import limiter, protected, public
 from app.config import Settings, get_settings
-from app.data.repository import DataUnavailable, ResidentRepository
+from app.data.repository import CallerRefused, DataUnavailable, ResidentRepository, SessionExpired, SourceUnreachable
 from app.engine.service import NOT_SUPPORTED_MESSAGE, QueryService
 from app.logging_setup import configure_logging
 from app.nlu.intent_router import DEFAULT_ROUTES_FILE, SemanticIntentRouter
@@ -27,6 +27,9 @@ from app.nlu.topic_gate import TopicGate
 from app.nlu.translator import QueryTranslator
 
 log = logging.getLogger(__name__)
+SESSION_EXPIRED_MESSAGE = "Your session has expired. Please sign in again."
+UNREACHABLE_MESSAGE = "The assistant can't reach the Care App right now. Please try again in a moment."
+CALLER_REFUSED_HINT = "Check the selected facility, or ask an administrator for access."
 
 SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
@@ -242,6 +245,21 @@ def create_app(
         first = exc.errors()[0] if exc.errors() else {}
         field_name = ".".join(str(p) for p in first.get("loc", [])[1:]) or "request"
         return JSONResponse({"error": f"{field_name}: {first.get('msg', 'invalid')}"}, status_code=400)
+
+    @app.exception_handler(SessionExpired)
+    async def session_expired(_: Request, exc: SessionExpired):  # snf_mcp rejected the access token (401)
+        log.warning("access token rejected by the data source", extra={"reason": str(exc)[:300]})
+        return JSONResponse({"error": SESSION_EXPIRED_MESSAGE}, status_code=401)
+
+    @app.exception_handler(CallerRefused)
+    async def caller_refused(_: Request, exc: CallerRefused):  # snf_mcp refused this user for this facility
+        log.warning("caller refused by the data source", extra={"reason": exc.reason[:300]})
+        return JSONResponse({"error": f"{exc.reason.rstrip('.')}. {CALLER_REFUSED_HINT}"}, status_code=403)
+
+    @app.exception_handler(SourceUnreachable)
+    async def source_unreachable(_: Request, exc: SourceUnreachable):  # snf_mcp down, wrong URL, timeout, 5xx
+        log.warning("data source unreachable", extra={"reason": str(exc)[:300]})
+        return JSONResponse({"error": UNREACHABLE_MESSAGE}, status_code=503)
 
     @app.exception_handler(DataUnavailable)
     async def data_unavailable(_: Request, exc: DataUnavailable):  # any route: snf_mcp unreachable, refused or no tool

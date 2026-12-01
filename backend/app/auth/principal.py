@@ -76,6 +76,7 @@ class Principal:
             facilities=facilities,
             can_read_family=base.can_read_family and self.can("family", p),
             can_read_family_contacts=base.can_read_family_contacts and self.can("family_contacts", p),
+            timezone=base.timezone,
         )
 
     def policy_version(self, policy: AccessPolicy | None = None) -> str:

@@ -23,6 +23,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 import yaml
+from pydantic import ValidationError
 
 from app.auth.gate import check_question
 from app.auth.guard import AccessDenied, current_principal, require, use_principal
@@ -30,23 +31,31 @@ from app.auth.policy import access_policy
 from app.auth.principal import SYSTEM, Principal
 from app.config import Settings
 from app.data.relations import family_relation, plan_uses_family
-from app.data.repository import DataUnavailable, NotSupported, ResidentRepository
+from app.data.repository import (
+    CallerRefused,
+    DataUnavailable,
+    NotSupported,
+    ResidentRepository,
+    SessionExpired,
+    SourceUnreachable,
+)
+from app.data.schema_config import collection_of, collections, collections_named
 from app.data.scope import assignment_scope, facility_scope
 from app.data.staff import staff_config
-from app.engine import beds, people
+from app.engine import people
 from app.engine.caller import CallerContext, use_caller
 from app.engine.describe import GROUP_LABELS, describe_plan
 from app.engine.executor import execute
 from app.engine.grounding import DateScan, check_plan, out_of_scope_terms, scan_question
 from app.engine.phraser import ResponsePhraser
-from app.engine.resolver import resolve_plan
+from app.engine.resolver import people_named, resolve_plan
 from app.engine.responder import HELP_OPTIONS, build_response
 from app.engine.semantic_cache import Compatibility, QuestionView, SemanticPlanCache
 from app.engine.steps import StepTrace, reason_code
 from app.engine.stores import TTLCache
 from app.models.plan import CARE_TYPES, STAFF_RELATION_FIELDS, STATUSES, QueryPlan, canonical_field
 from app.nlu import placeholders as ph
-from app.nlu.direct_query import DirectQueryBuilder
+from app.nlu.direct_query import DirectQueryBuilder, collection_plan
 from app.nlu.grammar import skeleton as grammar_skeleton
 from app.nlu.intent_router import DEFAULT_ROUTES_FILE, SemanticIntentRouter
 from app.nlu.missing_values import MissingValueDetector
@@ -177,7 +186,9 @@ def _compile_hint(exc: IRCompilationError) -> str:
 def _compile_failure_message(failure: dict | None, mask: Any, subject: str = "resident") -> str:
     """What the user reads when no executable plan is left. Written by the backend; quotes are the user's own words.
     `subject`: who the question is about (resident / staff / family), so the example fits the question."""
-    declined = DECLINED_MESSAGES.get(subject, MODEL_DECLINED_MESSAGE)
+    declined = DECLINED_MESSAGES.get(subject) or (
+        MODEL_DECLINED_MESSAGE if subject == "resident" else
+        f"I couldn't work out a safe way to answer that from the {subject} records. Please rephrase it more simply.")
     if not failure:
         return declined
 
@@ -192,7 +203,7 @@ def _compile_failure_message(failure: dict | None, mask: Any, subject: str = "re
     if failure.get("code") == "declared_ambiguous" and shown:
         return f"Could you clarify what you mean by {shown}? I want to be sure I answer the right question."
     if failure.get("code") == "declared_unsupported" and shown:
-        return (f"The {subject if subject in ('staff', 'family') else 'resident'} records can't answer {shown}. You can "
+        return (f"The {subject} records can't answer {shown}. You can "
                 "ask the question without that part, or rephrase it.")  # fmt: skip
     return declined
 
@@ -503,6 +514,8 @@ class QueryService:
         trace.record("receive_question", "received", chars=len(question), in_conversation=bool(session_id))
         try:
             result = await self._handle(question, session_id, query_id, trace)
+        except (SessionExpired, SourceUnreachable, CallerRefused):
+            raise  # not about the question: the API answers 401 / 503 / 403 (app/main.py)
         except NotSupported as exc:  # allowed, but the caller's tools cannot provide it: a data limitation
             log.info("not supported for this caller's tools", extra={"query_id": query_id, "reason": str(exc)[:200]})
             trace.finish("not_supported", tier="gate")
@@ -536,10 +549,12 @@ class QueryService:
     async def _handle(self, question: str, session_id: str | None, query_id: str, trace: StepTrace) -> dict[str, Any]:
         """The pipeline as named stages (the step numbers are app/engine/steps.py)."""
         t = self._prepare(question, session_id, query_id, trace)  # 02 mask · 03 structure · 04 memory
-        named = bool(t.mask.placeholders or t.mask.family or t.mask.persons or t.mask.model_persons)
-        person = self.person_questions.parse(question)
-        if beds.is_bed_question(question, named, person.name if person else None):  # the beds (app/engine/beds.py)
-            return await self._answer_beds(t)
+        if collections_named(question):  # beds, rides, care conferences ... (the collection registry)
+            mask = self._collection_mask(t)  # people's names hidden: "Sam Driver" names no ride
+            for name in collections_named(mask.model_text or mask.text):  # the one that explains every word answers
+                answered = await self._answer_collection(t, collections()[name], mask)
+                if answered is not None:
+                    return answered  # else the normal path: the model gets the collection's registry section
         stopped = await self._screen(t)  # 05 topic · 06 policy
         if stopped is not None:
             return stopped
@@ -1256,6 +1271,7 @@ class QueryService:
         context = self.schema_context(self._relevant_wings(masked, previous_json))
         # only the relation sections this question can need (each costs hundreds of prompt tokens on every call)
         context.family_rules, context.staff_rules = self._relations_needed(model_question or masked, previous_json, brief)
+        context.collections = collections_named(model_question or masked, previous_json)
         hints = scan.hints() + [
             f"'{masked[n.start : n.end]}' = age {' '.join(f'{k} {v}' for k, v in n.bounds.items())}" for n in scan.numbers
         ]
@@ -1327,10 +1343,16 @@ class QueryService:
         if principal.kind == "staff" and staff_options and options and all(o in HELP_OPTIONS for o in options):
             # the general suggestions ("… by care type") may need data a staff member's tools do not provide
             response = {**response, "clarificationOptions": staff_options[: len(options)]}
-        if principal.kind == "staff" and is_data and plan.entity != "staff" and response.get("summaryText"):
+        if principal.kind == "staff" and is_data and plan.entity in (None, "resident") and response.get("summaryText"):
             # R4: a staff member's resident answers cover their assigned residents only — said so, never "the census"
             response = {**response, "summaryText": response["summaryText"].replace(" in the census", "").rstrip()
                         + " " + access_policy().message("scoped_note")}  # fmt: skip
+        # a registry collection read straight from the Care App: its category (resident_schema.yaml) and what ran
+        spec = collection_of(plan.entity) if plan.entity not in (None, "resident", "staff") else None
+        sourced_category = spec.category if spec else None
+        tool_name = ("care_app.query_staff" if plan.entity == "staff" else "care_app.query_residents") if spec is None else (
+            f"snf_mcp.run_query:{spec.source['collection']}" if principal.kind != "staff"
+            else f"snf_mcp.{(getattr(self.repo, 'staff_tool_for', lambda _n: None)(spec.name) or 'not_supported')}")
         return {
             # who asked (app/auth): every answer says whose view of the data it is
             "caller": {"role": principal.kind, "name": principal.name or None, "facilityId": principal.facility_id,
@@ -1365,11 +1387,13 @@ class QueryService:
             "pipelineLatencyMs": latency,
             "policy": {
                 "passed": plan.action != "unsupported",
-                "policyCategory": "OUT_OF_SCOPE" if plan.action == "unsupported" else "STAFF_INTENT" if staff else "RESIDENT_INTENT",
+                "policyCategory": "OUT_OF_SCOPE" if plan.action == "unsupported" else (
+                    f"{sourced_category}_INTENT" if sourced_category else "STAFF_INTENT" if staff else "RESIDENT_INTENT"),
                 "violationReason": plan.message if plan.action == "unsupported" else None,
             },
             "intent": {
-                "category": (_STAFF_CATEGORY.get(plan.action) if plan.entity == "staff" else None) or _CATEGORY[plan.action],
+                "category": (f"{sourced_category}_QUERY" if sourced_category and is_data else None)
+                or (_STAFF_CATEGORY.get(plan.action) if plan.entity == "staff" else None) or _CATEGORY[plan.action],
                 "confidence": 1.0 if tier in ("cache", "direct", "template") else 0.9,
                 "matchedPattern": " · ".join(interpretation) or plan.action,
                 "parameters": plan_json,
@@ -1381,8 +1405,7 @@ class QueryService:
                 "jsonrpc": "2.0",
                 "id": query_id,
                 "method": "tools/call",
-                "params": {"name": "care_app.query_staff" if plan.entity == "staff" else "care_app.query_residents",
-                           "arguments": plan_json},
+                "params": {"name": tool_name, "arguments": plan_json},
             }
             if is_data
             else None,
@@ -1390,7 +1413,7 @@ class QueryService:
                 "jsonrpc": "2.0",
                 "id": query_id,
                 "result": {
-                    "tool": "care_app.query_staff" if plan.entity == "staff" else "care_app.query_residents",
+                    "tool": tool_name,
                     "data": {"matched": matched, "total": total},
                     "totalMatched": matched,
                     "filtersApplied": plan_json.get("filters", {}),
@@ -1477,34 +1500,44 @@ class QueryService:
         return self._result(t.query_id, t.question, plan, matched, total, response, "direct", ModelUsage(), latency,
                             validation_result="ok" if plan.is_data_query else "not_run", subject=subject)  # fmt: skip
 
-    async def _answer_beds(self, t: _Turn) -> dict[str, Any]:
-        """A bed question: admins read the `beds` collection through snf_mcp (one query, no model); staff and data
-        sources without beds raise NotSupported. A bed question with a word it does not understand asks to rephrase."""
-        rooms_of = getattr(self.repo, "bed_rooms", None)
-        if rooms_of is None:
-            raise NotSupported("this data source has no beds", ("beds",))
-        rooms = await rooms_of()
-        asked = beds.parse(t.question)
-        t.trace.skip_until("fast_path", "bed question")
-        if asked is None:
-            plan = QueryPlan(action="clarify", message=beds.HELP)
-            response = {"headline": "Need a bit more detail", "summaryText": beds.HELP, "count": 0,
-                        "needsClarification": True}  # fmt: skip
-        else:
-            plan = QueryPlan(action="count")
-            response = beds.answer(asked, rooms, self.settings.app_timezone)
-        t.trace.record("fast_path", "answered" if asked else "clarified", method="beds")
-        t.trace.finish("answered" if asked else "clarified", tier="direct", model_calls=0)
+    def _collection_mask(self, t: _Turn):
+        """The question with people masked by the caller's own names (with snf_mcp the startup index is empty)."""
+        index = self.index
+        if t.mask.placeholders or t.mask.model_persons or t.mask.family or index is None:
+            return t.mask
+        return index.mask(t.question, family=self.settings.family_name_resolution_enabled)
+
+    async def _answer_collection(self, t: _Turn, spec, mask) -> dict[str, Any] | None:
+        """A question about ONE registry collection read straight from the Care App (beds, transport requests ...),
+        answered without the model when every word is explained by the registry and the language config
+        (direct_query.collection_plan); None otherwise. Resident names are masked with the caller's own names (with
+        snf_mcp the startup index is empty: names are loaded per caller). The plan runs like any other: the access
+        guard (the capability that is base_of the entity), then the caller's data source."""
+        index = self.index
+        values_of = getattr(self.repo, "collection_values", None)  # recorded values: "hospital" is a destination
+        known = await values_of(spec) if values_of is not None else {}
+        raw = collection_plan(mask.model_text or mask.text, spec, t.today_d,
+                              (self.routes.get("direct") or {}).get("collections") or {}, people_named(mask, index),
+                              known)  # fmt: skip
+        try:
+            plan = QueryPlan.model_validate(raw) if raw is not None else None
+        except ValidationError:
+            plan = None
+        if plan is None:
+            return None
+        t.trace.skip_until("fast_path", "collection question")
+        try:
+            data = await execute(plan, self.repo)
+        except AccessDenied as exc:
+            return self._access_denied(t, exc)
+        response = build_response(plan, data)
+        t.trace.record("fast_path", "answered", method="collection", collection=spec.name)
+        t.trace.finish("answered", tier="direct", model_calls=0)
         self.stats.queries += 1
         self.stats.by_tier["direct"] += 1
         latency = round((time.perf_counter() - t.started) * 1000)
-        result = self._result(t.query_id, t.question, plan, response.get("count", 0), len(beds.flatten(rooms)),
-                              response, "direct", ModelUsage(), latency)  # fmt: skip
-        result["interpretation"] = ["Beds", *([beds.describe(asked).capitalize()] if asked and beds.describe(asked) else []),
-                                    *([f"Room {', '.join(map(str, asked.rooms))}"] if asked and asked.rooms else [])]  # fmt: skip
-        result["intent"] = {**result["intent"], "category": "BED_QUERY"}
-        result["policy"] = {**result["policy"], "policyCategory": "BED_INTENT"}
-        return result
+        return self._result(t.query_id, t.question, plan, data.matched, data.total, response, "direct", ModelUsage(),
+                            latency, validation_result="ok")  # fmt: skip
 
     def _unknown_person(self, t: _Turn, asked) -> bool:
         """A question about ONE named person that nobody can answer: nothing in it was recognised as a person, and the
@@ -1541,7 +1574,12 @@ class QueryService:
 
     def _subject(self, t: _Turn) -> str:
         """Who a question is about, for the backend's own messages: staff (a staff word or a recognised staff name),
-        family (a family word or family member), otherwise residents."""
+        family (a family word or family member), a registry collection the question names (its records: "bed",
+        "transport request"), otherwise residents."""
+        named = collections_named(t.question)
+        if len(named) == 1:
+            spec = collections()[named[0]]
+            return spec.one or spec.label
         cfg = staff_config()
         staff_named = any((c or {}).get("staff") for c in {**t.mask.persons, **t.mask.model_persons}.values())
         about_residents = re.search(r"\b(?:residents?|patients?)\b", t.question, re.I) and not t.mask.model_persons
