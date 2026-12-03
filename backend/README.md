@@ -128,6 +128,26 @@ key can be read. Shorter backup retention and retiring old keys after rotation n
 Tests needing MongoDB run when `MEMORY_TEST_MONGODB_URI` is set, e.g.
 `docker run -d -p 27019:27017 mongo:7` and `MEMORY_TEST_MONGODB_URI=mongodb://127.0.0.1:27019 uv run pytest tests/memory`.
 
+## Stop a running question (`app/api/cancellation.py`)
+
+While a question is being answered the chat shows **Stop** (and Esc stops). The UI sends
+`POST /api/query/cancel {"request_id": …}` for the question's own `request_id`; closing the tab has the same effect
+(the server notices the disconnect within about 0.5 s).
+
+- Response: `{"state": "cancelled"}` (stopped; the conversation's lock is already released when it returns),
+  `"finished"` (too late: the answer arrives normally) or `"unknown"` (no such running question of this caller; a stop
+  that arrives before its question registered still stops it on arrival, for 30 s).
+- Only the caller who sent a question can stop it: the registry key is the conversation owner (or principal) plus the
+  exact request id. For anyone else the answer is `"unknown"`.
+- What a stop saves: any model call not yet started (a slot wait, the retry, phrasing) and all later work. Cancelling
+  the in-flight HTTP request does **not** guarantee that Bedrock stops generating or does not bill that request.
+- Conversation memory: a stopped question is not saved and never used as context (the turn is only marked
+  abandoned); once its answer is being saved, a stop is too late.
+- Logs: `query cancelled` (query id, source user / disconnect, stage, model calls, tokens of completed calls; never
+  question text) and `query cancel requested` (request id, state). `Stats.cancelled` counts stops.
+- **One process only:** the registry is in memory, so the service must run as ONE ECS task (desired count 1, no
+  autoscaling). Shared state (Redis) is required before scaling out: see `TODO.md`.
+
 ## Run locally
 
 Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).

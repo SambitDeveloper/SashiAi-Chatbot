@@ -1,10 +1,17 @@
-import { ConversationPage, QueryExecutionResult, ResidentRecord } from '../types/resident';
+import { CancelResponse, ConversationPage, QueryExecutionResult, ResidentRecord } from '../types/resident';
 
 /** Thin client for the Python resident-query API (proxied to /api by Vite in development). */
 
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) {
     super(message);
+  }
+}
+
+/** The question was stopped (by the user): not an error, never retried. */
+export class QueryCancelled extends Error {
+  constructor() {
+    super('The question was stopped.');
   }
 }
 
@@ -32,6 +39,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     res = await fetch(path, { ...init, headers: { 'Content-Type': 'application/json', ...signedIn, ...(init?.headers || {}) } });
   } catch {
+    if (init?.signal?.aborted) throw new QueryCancelled();
     throw new ApiError('Cannot reach the server. Check that the backend is running.', 0);
   }
   const body = await res.json().catch(() => ({}));
@@ -46,28 +54,51 @@ export interface ApiMeta {
   dataBrowserEnabled: boolean;
 }
 
-const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+/** Wait `ms`, or end early with QueryCancelled when `signal` aborts. */
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new QueryCancelled());
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener('abort', () => {
+      clearTimeout(timer);
+      reject(new QueryCancelled());
+    }, { once: true });
+  });
+}
 
 /**
- * Send one message. `requestId` identifies the message: a retry sends the SAME id, so the server answers it once.
- * 409 = the previous message is still being answered (or its lock expired): retried a few times with the same id.
+ * Send one message. `requestId` identifies the message: a retry sends the SAME id, so the server answers it once,
+ * and it is the id a stop names (cancelQuery). 409 = the previous message is still being answered: retried a few
+ * times with the same id. `signal` aborts the wait (and any retry) at once: QueryCancelled.
  * `sessionId` is only used when the server's conversation memory is off.
  */
-async function sendQuery(query: string, requestId: string, sessionId?: string): Promise<QueryExecutionResult> {
+async function sendQuery(query: string, requestId: string, sessionId?: string, signal?: AbortSignal): Promise<QueryExecutionResult> {
   const body = JSON.stringify({ query, request_id: requestId, ...(sessionId ? { session_id: sessionId } : {}) });
   for (let attempt = 0; ; attempt++) {
     try {
-      return await request<QueryExecutionResult>('/api/query', { method: 'POST', body });
+      const result = await request<QueryExecutionResult | { cancelled: true }>('/api/query', { method: 'POST', body, signal });
+      if ('cancelled' in result && result.cancelled) throw new QueryCancelled(); // stopped on the server first
+      return result as QueryExecutionResult;
     } catch (err) {
       const retriable = err instanceof ApiError && (err.status === 409 || (err.status === 0 && attempt === 0));
       if (!retriable || attempt >= 3) throw err;
-      await sleep(1500 * (attempt + 1));
+      await sleep(1500 * (attempt + 1), signal);
     }
   }
 }
 
+/** Ask the server to stop the user's running question `requestId` (keepalive: still sent if the page closes). */
+function cancelQuery(requestId: string): Promise<CancelResponse> {
+  return request<CancelResponse>('/api/query/cancel', {
+    method: 'POST',
+    body: JSON.stringify({ request_id: requestId }),
+    keepalive: true
+  });
+}
+
 export const api = {
   query: sendQuery,
+  cancelQuery,
   /** The user's ONE conversation (found by the server from the login): latest turns, or older than `before`. */
   conversation: (before?: number | null) =>
     request<ConversationPage>(`/api/conversation${before ? `?before=${before}` : ''}`),

@@ -26,6 +26,7 @@ class Stats:
     external_llm_calls: int = 0  # requests sent to an off-server model (LLM_PROVIDER=bedrock); 0 with the local model
     model_calls_attempted: int = 0  # every request sent (or queued) to the local model, whatever its outcome
     model_calls_timed_out: int = 0
+    cancelled: int = 0  # questions stopped by the user or a disconnect (api/cancellation.py)
 
     def add(self, u: ModelUsage) -> None:
         self.model_calls += u.calls

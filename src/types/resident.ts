@@ -241,6 +241,15 @@ export interface ConversationPage {
   before: number | null;
 }
 
+/** POST /api/query/cancel: "cancelled" = stopped; "finished" = too late, the answer is on its way;
+ *  "unknown" = no such running question of this user (or not registered yet: it is stopped on arrival). */
+export type CancelState = 'cancelled' | 'finished' | 'unknown';
+
+export interface CancelResponse {
+  state: CancelState;
+  requestId: string;
+}
+
 export interface ChatMessage {
   id: string;
   sender: 'user' | 'assistant';
