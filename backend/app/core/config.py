@@ -158,6 +158,33 @@ class Settings(BaseSettings):
     plan_cache_ttl_hours: float = Field(default=12.0, gt=0, le=24 * 365)
     plan_cache_store_templates: bool = True  # store checked, executed plans as reusable templates (re-validated on reuse)
 
+    # Conversation memory (app/memory): ONE ongoing conversation per user and facility, stored encrypted in a DEDICATED
+    # MongoDB database (its own restricted credential: readWrite on MEMORY_DATABASE only). Off until configured; when
+    # off, follow-ups use the per-process session cache above (session_id from the client).
+    memory_enabled: bool = False
+    memory_mongodb_uri: SecretStr | None = None
+    memory_database: str = "sashiai_memory"
+    memory_timeout_seconds: float = Field(default=5.0, gt=0, le=30)  # one database call; over → memory unavailable
+    # Each conversation's data key is wrapped (AES-256-GCM) by this environment's master key (app/memory/keys.py).
+    # MEMORY_MASTER_KEYS: "<version>:<base64 of 32 random bytes>", several comma-separated during a rotation, injected
+    # by the deployment's secret mechanism; never committed, never in an image, never shared between environments.
+    # MEMORY_MASTER_KEY_VERSION: the version new conversations are wrapped with (required when several are listed).
+    # MEMORY_KEY_SCOPE: which environment the keys belong to; a development key is refused in production.
+    memory_master_keys: SecretStr | None = None
+    memory_master_key_version: str | None = None
+    memory_key_scope: Literal["development", "staging", "production"] | None = None
+    # Removed key providers: still declared only so a leftover value stops startup with a clear message.
+    memory_kms_key_id: str | None = None
+    memory_local_master_key: SecretStr | None = None
+    # The owner key is HMAC-SHA256(this secret, Cognito sub): the database never holds who the user is.
+    memory_user_key_secret: SecretStr | None = None
+    memory_retention_days: float = Field(default=5.0, gt=0, le=90)  # every turn is deleted this long after it was sent
+    memory_lookback_turns: int = Field(default=20, ge=1, le=100)  # how far "her" / "that ride" may reach back
+    memory_lookback_hours: float = Field(default=24.0, gt=0, le=24 * 7)
+    # one turn's lock on its conversation: longer than a model question can take (LLM_REQUEST_BUDGET_SECONDS + retry)
+    memory_lease_seconds: float = Field(default=180.0, ge=10, le=900)
+    memory_history_page_size: int = Field(default=20, ge=1, le=100)
+
     # HTTP
     rate_limit_per_minute: int = Field(default=60, ge=1)
     rate_limit_per_day: int = Field(default=2000, ge=1)  # per IP, on POST /api/query
@@ -185,6 +212,31 @@ class Settings(BaseSettings):
         for name in ("plan_cache_database", "plan_cache_collection", "plan_cache_vector_index"):
             if not getattr(self, name).strip():
                 raise ValueError(f"{name.upper()} must not be empty")
+        return self
+
+    @model_validator(mode="after")
+    def _memory_config(self) -> "Settings":
+        """Fail at startup, with a clear message, when conversation memory is enabled but not safely configured."""
+        if not self.memory_enabled:
+            return self
+        if self.memory_mongodb_uri is None or not self.memory_mongodb_uri.get_secret_value().strip():
+            raise ValueError("MEMORY_ENABLED=true needs MEMORY_MONGODB_URI (a dedicated, restricted credential)")
+        if not self.memory_database.strip():
+            raise ValueError("MEMORY_DATABASE must not be empty")
+        secret = self.memory_user_key_secret.get_secret_value() if self.memory_user_key_secret else ""
+        if len(secret) < 32:
+            raise ValueError("MEMORY_ENABLED=true needs MEMORY_USER_KEY_SECRET (at least 32 characters)")
+        if self.memory_kms_key_id or self.memory_local_master_key is not None:
+            raise ValueError("MEMORY_KMS_KEY_ID / MEMORY_LOCAL_MASTER_KEY are no longer used: remove them and set "
+                             "MEMORY_MASTER_KEYS and MEMORY_KEY_SCOPE (backend/README.md, Conversation memory)")  # fmt: skip
+        if self.memory_master_keys is None or not self.memory_master_keys.get_secret_value().strip():
+            raise ValueError("MEMORY_ENABLED=true needs MEMORY_MASTER_KEYS (e.g. 'v1:<base64 of 32 random bytes>')")
+        if self.memory_key_scope is None:
+            raise ValueError("MEMORY_ENABLED=true needs MEMORY_KEY_SCOPE: development, staging or production")
+        if self.environment == "production" and self.memory_key_scope == "development":
+            raise ValueError("a development master key (MEMORY_KEY_SCOPE=development) is not allowed in production")
+        if self.memory_key_scope == "production" and self.environment != "production":
+            raise ValueError("production master keys (MEMORY_KEY_SCOPE=production) only run with ENVIRONMENT=production")
         return self
 
     @model_validator(mode="after")

@@ -117,6 +117,17 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
           </div>
         )}
 
+        {/* Who a back-reference ("her", "that resident") was taken to mean, from the earlier conversation */}
+        {exec?.conversation && exec.conversation.resolved.length > 0 && (
+          <p className="mb-2 text-[11px] text-slate-500">
+            Following up on{' '}
+            <span className="font-semibold text-brand-700">
+              {exec.conversation.resolved.map(r => r.label).join(', ')}
+            </span>{' '}
+            from earlier in this conversation
+          </p>
+        )}
+
         {/* How the question was understood */}
         {exec?.interpretation && exec.interpretation.length > 0 && !isPolicyViolation && !isNotSupported && !needsClarification && (
           <div className="flex flex-wrap items-center gap-1.5 mb-3 text-[11px]">

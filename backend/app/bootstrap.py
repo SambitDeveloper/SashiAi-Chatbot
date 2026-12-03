@@ -102,3 +102,24 @@ def build_semantic_cache(settings: Settings, topic_gate: TopicGate | None):
         embedding_model=settings.topic_gate_model,
         store_templates=settings.plan_cache_store_templates,
     )
+
+
+def build_memory(settings: Settings, service):
+    """Conversation memory (app/memory), off unless MEMORY_ENABLED. Settings has already refused unsafe configs."""
+    if not settings.memory_enabled:
+        return None
+    from app.memory.conversation import ConversationMemory
+    from app.memory.keys import DekCache, build_key_provider
+    from app.memory.store import ConversationStore
+
+    provider = build_key_provider(settings)  # an invalid or missing key stops startup here (fail closed)
+    store = ConversationStore(
+        settings.memory_mongodb_uri.get_secret_value(), settings.memory_database, settings.memory_timeout_seconds,
+        settings.memory_retention_days, settings.memory_lease_seconds,
+    )  # fmt: skip
+    log.info("conversation memory enabled", extra={  # identifiers only, never key material
+        "database": settings.memory_database, "key_provider": provider.name, "key_scope": provider.master.scope,
+        "key_version": provider.master.active, "key_id": provider.active_key_id,
+        "key_versions": sorted(provider.master.keys)})  # fmt: skip
+    return ConversationMemory(store, DekCache(provider), service, settings)
+

@@ -189,6 +189,8 @@ export interface QueryExecutionResult {
   model?: string | null;
   /** Always 0: no external language model is called. */
   externalLlmCalls?: number;
+  /** Conversation memory for this answer (absent when memory is off): labels only, never record ids. */
+  conversation?: ConversationInfo;
   response: {
     headline: string;
     summaryText: string;
@@ -209,6 +211,34 @@ export interface QueryExecutionResult {
     /** Explicit projection: the columns the question asked to see (identity is always shown). Absent → default columns. */
     columns?: ResultColumn[];
   };
+}
+
+/** How conversation memory handled one answer (backend app/memory). */
+export interface ConversationInfo {
+  memory: 'on' | 'unavailable';
+  saved: boolean;
+  seq: number | null;
+  replayed: boolean;
+  /** Back-references resolved in this question, e.g. "her" → { kind: "resident", label: "Mary Jones" }. */
+  resolved: Array<{ kind: string; label: string }>;
+}
+
+/** One stored turn of the user's conversation (GET /api/conversation), re-checked against their current access. */
+export interface ConversationTurn {
+  seq: number;
+  at: string;
+  question: string;
+  result: QueryExecutionResult;
+  hidden: boolean;
+}
+
+export interface ConversationPage {
+  enabled: boolean;
+  available: boolean;
+  turns: ConversationTurn[];
+  hasMore: boolean;
+  /** Pass as `before` to load the next, older page. */
+  before: number | null;
 }
 
 export interface ChatMessage {

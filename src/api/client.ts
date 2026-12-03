@@ -1,4 +1,4 @@
-import { QueryExecutionResult, ResidentRecord } from '../types/resident';
+import { ConversationPage, QueryExecutionResult, ResidentRecord } from '../types/resident';
 
 /** Thin client for the Python resident-query API (proxied to /api by Vite in development). */
 
@@ -46,16 +46,43 @@ export interface ApiMeta {
   dataBrowserEnabled: boolean;
 }
 
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+/**
+ * Send one message. `requestId` identifies the message: a retry sends the SAME id, so the server answers it once.
+ * 409 = the previous message is still being answered (or its lock expired): retried a few times with the same id.
+ * `sessionId` is only used when the server's conversation memory is off.
+ */
+async function sendQuery(query: string, requestId: string, sessionId?: string): Promise<QueryExecutionResult> {
+  const body = JSON.stringify({ query, request_id: requestId, ...(sessionId ? { session_id: sessionId } : {}) });
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await request<QueryExecutionResult>('/api/query', { method: 'POST', body });
+    } catch (err) {
+      const retriable = err instanceof ApiError && (err.status === 409 || (err.status === 0 && attempt === 0));
+      if (!retriable || attempt >= 3) throw err;
+      await sleep(1500 * (attempt + 1));
+    }
+  }
+}
+
 export const api = {
-  query: (query: string, sessionId: string) =>
-    request<QueryExecutionResult>('/api/query', { method: 'POST', body: JSON.stringify({ query, session_id: sessionId }) }),
+  query: sendQuery,
+  /** The user's ONE conversation (found by the server from the login): latest turns, or older than `before`. */
+  conversation: (before?: number | null) =>
+    request<ConversationPage>(`/api/conversation${before ? `?before=${before}` : ''}`),
   meta: () => request<ApiMeta>('/api/meta'),
   residents: () => request<{ residents: ResidentRecord[] }>('/api/residents')
 };
 
-/** One conversation id per browser tab, so follow-up questions ("how many of them...") have context. */
-export function newSessionId(): string {
+function randomId(prefix: string): string {
   return typeof crypto !== 'undefined' && 'randomUUID' in crypto
-    ? crypto.randomUUID()
-    : `s-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    ? `${prefix}-${crypto.randomUUID()}`
+    : `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
+
+/** A new id for one message (stays the same across its retries). */
+export const newRequestId = () => randomId('req');
+
+/** Follow-up context for one page view, used only when the server has no conversation memory. Nothing is stored. */
+export const newSessionId = () => randomId('s');

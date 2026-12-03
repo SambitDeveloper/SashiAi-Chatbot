@@ -58,7 +58,7 @@ from app.engine.responder import build_response
 from app.engine.results import ResultShaping
 from app.engine.semantic_cache import Compatibility, QuestionView, SemanticPlanCache
 from app.engine.steps import StepTrace, reason_code
-from app.engine.turn import Stats, Turn
+from app.engine.turn import Stats, Turn, TurnRecord
 from app.llm.translator import QueryTranslator
 from app.nlu import placeholders as ph
 from app.nlu.direct_query import DirectQueryBuilder
@@ -258,21 +258,43 @@ class QueryService(PlanningStages, ModelInput, FastAnswers, ResultShaping):
     # ------------------------------------------------------------------ main entry
     async def handle(
         self, question: str, session_id: str | None = None, caller: CallerContext | None = None,
-        principal: Principal | None = None,
+        principal: Principal | None = None, record: TurnRecord | None = None,
     ) -> dict[str, Any]:
         """Answer one question. Every pipeline step is logged as step-01 … step-19 (app/engine/steps.py).
         `caller`: facility scope and family permissions (default: from Settings, today's unrestricted behaviour).
         `principal`: who is asking (app/auth; default: no identity = unrestricted). Their modules and resident scope
-        narrow `caller`, every query (row scope) and the names this request may resolve."""
+        narrow `caller`, every query (row scope) and the names this request may resolve.
+        `record`: the stored conversation's view of this question (app/memory; engine/turn.py TurnRecord). Given, the
+        previous turn comes from it instead of the per-process session cache, and the service fills its outputs."""
         principal = principal or SYSTEM
         caller = principal.caller(caller or CallerContext.from_settings(self.settings))
         with (facility_scope(caller.facilities), assignment_scope(principal.assignment()), use_caller(caller),
               use_principal(principal)):  # fmt: skip
             index_token = _REQUEST_INDEX.set(await self._index_for(principal, caller))
             try:
-                return await self._handle_scoped(question, session_id)
+                if record is not None:
+                    record.index = self.index
+                return await self._handle_scoped(question, session_id, record)
             finally:
                 _REQUEST_INDEX.reset(index_token)
+
+    def _masking_index(self) -> EntityIndex:
+        """The names a question is masked with. Normally the FULL shared index (a name the caller may not see is still
+        hidden from the model). With per-user data (snf_mcp) the shared index is empty by design (names load per
+        caller with their first request), so it would mask nothing: there, the caller's own index, which holds every
+        name this caller can name."""
+        if getattr(self.repo, "per_caller", False) and self.index is not None:
+            return self.index
+        return self._index
+
+    async def caller_index(self, principal: Principal | None = None) -> EntityIndex | None:
+        """The names `principal` may resolve right now (their own view when restricted): conversation memory re-checks
+        stored mentions against it before showing or reusing them."""
+        principal = principal or SYSTEM
+        caller = principal.caller(CallerContext.from_settings(self.settings))
+        with (facility_scope(caller.facilities), assignment_scope(principal.assignment()), use_caller(caller),
+              use_principal(principal)):  # fmt: skip
+            return await self._index_for(principal, caller) or self._index
 
     async def browse(self, filters, sort, limit: int, principal: Principal | None = None) -> list[dict]:
         """The data browser's resident list, under the same guardrails as a question (Residents module, row scope)."""
@@ -300,13 +322,14 @@ class QueryService(PlanningStages, ModelInput, FastAnswers, ResultShaping):
             self._caller_indexes.set(key, index)
         return index
 
-    async def _handle_scoped(self, question: str, session_id: str | None) -> dict[str, Any]:
+    async def _handle_scoped(self, question: str, session_id: str | None, record: TurnRecord | None) -> dict[str, Any]:
         query_id = f"q_{secrets.token_hex(6)}"
         received = time.perf_counter()
         trace = StepTrace(query_id, log)
-        trace.record("receive_question", "received", chars=len(question), in_conversation=bool(session_id))
+        trace.record("receive_question", "received", chars=len(question),
+                     in_conversation=bool(session_id) or record is not None)  # fmt: skip
         try:
-            result = await self._handle(question, session_id, query_id, trace)
+            result = await self._handle(question, session_id, query_id, trace, record)
         except (SessionExpired, SourceUnreachable, CallerRefused):
             raise  # not about the question: the API answers 401 / 503 / 403 (app/api/errors.py)
         except NotSupported as exc:  # allowed, but the caller's tools cannot provide it: a data limitation
@@ -339,9 +362,19 @@ class QueryService(PlanningStages, ModelInput, FastAnswers, ResultShaping):
         )
         return result
 
-    async def _handle(self, question: str, session_id: str | None, query_id: str, trace: StepTrace) -> dict[str, Any]:
+    async def _handle(
+        self, question: str, session_id: str | None, query_id: str, trace: StepTrace, record: TurnRecord | None = None
+    ) -> dict[str, Any]:
         """The pipeline as named stages (the step numbers are app/engine/steps.py)."""
-        t = self._prepare(question, session_id, query_id, trace)  # 02 mask · 03 structure · 04 memory
+        if record is not None and record.bind is not None:
+            # back-references to an earlier turn ("her", "that resident"): bound to ONE person, or asked about
+            probe = self._masking_index().mask(question, family=self.settings.family_name_resolution_enabled)
+            binding = record.bind(question, probe, self.index)
+            if binding.message is not None:
+                return self._reference_unresolved(query_id, question, trace, binding.message, binding.options)
+            if binding.question:
+                question, record.bound = binding.question, list(binding.bound)
+        t = self._prepare(question, session_id, query_id, trace, record)  # 02 mask · 03 structure · 04 memory
         if collections_named(question):  # beds, rides, care conferences ... (the collection registry)
             mask = self._collection_mask(t)  # people's names hidden: "Sam Driver" names no ride
             for name in collections_named(mask.model_text or mask.text):  # the one that explains every word answers
@@ -374,7 +407,9 @@ class QueryService(PlanningStages, ModelInput, FastAnswers, ResultShaping):
         return await self._answer(t, outcome, plan, g, grounding_problems)  # 16 execute · 17 answer · 18 remember · 19
 
     # ------------------------------------------------------------------ stages
-    def _prepare(self, question: str, session_id: str | None, query_id: str, trace: StepTrace) -> Turn:
+    def _prepare(
+        self, question: str, session_id: str | None, query_id: str, trace: StepTrace, record: TurnRecord | None = None
+    ) -> Turn:
         started = time.perf_counter()
         assert self.index is not None, "service not started"
         today = self.settings.today()
@@ -382,10 +417,15 @@ class QueryService(PlanningStages, ModelInput, FastAnswers, ResultShaping):
         trace.start("mask_names")
         # every known name is masked with the FULL index (no name the caller cannot see ever reaches the model as
         # text); a restricted caller's candidates are then limited to what they may see (app/auth): an out-of-scope
-        # name is answered exactly like an unknown one
-        mask = self._index.mask(question, family=self.settings.family_name_resolution_enabled)
-        if self.index is not self._index:
+        # name is answered exactly like an unknown one. Per-user data (snf_mcp) has no shared names: the caller's own.
+        masker = self._masking_index()
+        mask = masker.mask(question, family=self.settings.family_name_resolution_enabled)
+        if self.index is not masker:
             _limit_mask(mask, set(self.index.display_by_id))
+        if record is not None:
+            if record.bound:
+                _narrow_to_bound(mask, record.bound)  # a bound "her" names exactly one record, whatever shares the name
+            record.named = _named_people(mask)
         trace.record("mask_names", "ok", residents_masked=len(mask.placeholders),
                      ambiguous_names=sum(1 for ids in mask.placeholders.values() if len(ids) > 1))  # fmt: skip
         scan = scan_question(mask.text, today_d)
@@ -398,8 +438,9 @@ class QueryService(PlanningStages, ModelInput, FastAnswers, ResultShaping):
             cross_record=bool(structure.cross_record) or None, dates_found=len(scan.dates),
         )  # fmt: skip
 
-        session_key = _session_cache_key(session_id, self.cache_context) if session_id else None
-        previous_entry = self.sessions.get(session_key) if session_key else None
+        # the previous turn: from the stored conversation (app/memory) when there is one, else the per-process cache
+        session_key = _session_cache_key(session_id, self.cache_context) if session_id and record is None else None
+        previous_entry = record.previous if record is not None else self.sessions.get(session_key) if session_key else None
         previous = previous_entry.get("request_ir") if previous_entry else None
         previous_plan = previous_entry.get("plan") if previous_entry else None
         previous_filters = dict((previous_plan or {}).get("filters") or {}) if previous_plan else {}
@@ -420,7 +461,7 @@ class QueryService(PlanningStages, ModelInput, FastAnswers, ResultShaping):
             template_view=QuestionView(
                 mask.text, list(mask.placeholders), scan, self.index, self.date_anchors, dict(mask.placeholders)
             ),
-            template_compat=self._template_compat() if self.semantic_cache is not None else None,
+            template_compat=self._template_compat() if self.semantic_cache is not None else None, record=record,
         )  # fmt: skip
 
     async def _screen(self, t: Turn) -> dict[str, Any] | None:
@@ -506,17 +547,18 @@ class QueryService(PlanningStages, ModelInput, FastAnswers, ResultShaping):
                 source="fast_path" if t.tier == "direct" else "local_model",
             )  # fmt: skip
             template_recorded = template_skip is None
-        saved = bool(t.session_id and plan.is_data_query)
-        if saved and t.session_key:
-            self.sessions.set(
-                t.session_key,
-                {
-                    "plan": plan.model_dump(mode="json", exclude_none=True),
-                    # what the next model call reads as the previous plan: staff names as this turn's person_N
-                    "request_ir": t.mask.hide_names_in(t.request_ir),
-                    "persons": {**t.mask.inherited_persons, **t.mask.persons, **t.mask.model_persons},
-                },
-            )
+        # what a follow-up of the NEXT turn builds on ("how many of them …"): only data answers replace it
+        followup = {
+            "plan": plan.model_dump(mode="json", exclude_none=True),
+            # what the next model call reads as the previous plan: staff names as this turn's person_N
+            "request_ir": t.mask.hide_names_in(t.request_ir),
+            "persons": {**t.mask.inherited_persons, **t.mask.persons, **t.mask.model_persons},
+        } if plan.is_data_query else None  # fmt: skip
+        saved = bool((t.session_id or t.record is not None) and followup)
+        if followup and t.session_key:
+            self.sessions.set(t.session_key, followup)
+        if t.record is not None:  # the stored conversation keeps it with this turn (app/memory)
+            t.record.plan, t.record.data, t.record.followup = plan, data, followup
         trace.record("remember", "ok", template_recorded=template_recorded,
                      template_skip=template_skip.split(":")[0] if template_skip else None,
                      template_used=t.template_id, conversation_saved=saved)  # fmt: skip
@@ -600,6 +642,35 @@ class QueryService(PlanningStages, ModelInput, FastAnswers, ResultShaping):
                 and self.index is not None and not self.index.display_by_id):  # fmt: skip
             return self._access_denied(t, None, access_policy().message("no_residents"))
         return None
+
+
+def _narrow_to_bound(mask: MaskResult, bound: list[dict[str, str]]) -> None:
+    """A back-reference bound to ONE record (app/memory) was written into the question as that person's name: the
+    placeholder for that name may stand for that record only (a namesake is never a candidate)."""
+    for b in bound:
+        label = b["label"].lower()
+        if b["kind"] == "resident":
+            for k, original in mask.originals.items():
+                if original.lower() == label and b["key"].upper() in [str(i).upper() for i in mask.placeholders.get(k, [])]:
+                    mask.placeholders[k] = [b["key"].upper()]
+        elif b["kind"] == "staff":
+            name = b["key"].split("|", 1)[0]
+            for persons in (mask.persons, mask.model_persons):
+                for k, cands in persons.items():
+                    if (mask.entity_originals.get(k) or "").lower() == label and name in (cands.get("staff") or []):
+                        persons[k] = {"staff": [name], "residents": [], "family": []}
+
+
+def _named_people(mask: MaskResult) -> list[tuple[str, str]]:
+    """The people a question named unambiguously: a resident name with one candidate, a staff name that is nobody
+    else's (conversation memory keeps them as the turn's mentions)."""
+    named = [("resident", ids[0]) for ids in mask.placeholders.values() if len(ids) == 1]
+    for persons in (mask.persons, mask.model_persons):
+        for cands in persons.values():
+            staff = cands.get("staff") or []
+            if len(staff) == 1 and not cands.get("residents") and not cands.get("family"):
+                named.append(("staff", staff[0]))
+    return list(dict.fromkeys(named))
 
 
 def _load_routes(settings: Settings) -> dict:

@@ -1,11 +1,10 @@
 import React from 'react';
-import { Bot, Database, Sliders, RefreshCw, Layers } from 'lucide-react';
+import { Bot, Database, Sliders, Layers } from 'lucide-react';
 
 interface HeaderProps {
   onOpenInspector: () => void;
   onOpenDatabase: () => void;
   onOpenArchitecture: () => void;
-  onResetChat: () => void;
   totalTokensUsed: number;
   totalResidents?: number;
 }
@@ -14,7 +13,6 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenInspector,
   onOpenDatabase,
   onOpenArchitecture,
-  onResetChat,
   totalTokensUsed,
   totalResidents
 }) => {
@@ -61,16 +59,6 @@ export const Header: React.FC<HeaderProps> = ({
           <span>System Design</span>
         </button>
       </nav>
-
-      {/* Primary action */}
-      <button
-        onClick={onResetChat}
-        className="flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-navy-900 bg-white rounded-full hover:bg-brand-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-bubble"
-        title="Start a new conversation"
-      >
-        <RefreshCw className="w-3.5 h-3.5" />
-        <span>New Session</span>
-      </button>
     </header>
   );
 };

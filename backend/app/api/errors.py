@@ -10,6 +10,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.data.repository import CallerRefused, DataUnavailable, SessionExpired, SourceUnreachable
 from app.engine.messages import NOT_SUPPORTED_MESSAGE
+from app.memory.errors import ConversationBusy, RequestReused
 
 log = logging.getLogger(__name__)
 
@@ -18,6 +19,8 @@ UNREACHABLE_MESSAGE = "The assistant can't reach the Care App right now. Please 
 CALLER_REFUSED_HINT = "Check the selected facility, or ask an administrator for access."
 RATE_LIMITED_MESSAGE = "Too many requests. Please wait a moment and try again."
 UNHANDLED_MESSAGE = "Something went wrong. Please try again."
+BUSY_MESSAGE = "Your previous message is still being answered. Please wait a moment."
+REUSED_MESSAGE = "This message id was already used for a different question."
 
 
 def add_error_handlers(app: FastAPI) -> None:
@@ -50,6 +53,15 @@ def add_error_handlers(app: FastAPI) -> None:
     async def data_unavailable(_: Request, exc: DataUnavailable):  # any route: snf_mcp unreachable, refused or no tool
         log.warning("data not available through MCP: %s", exc)
         return JSONResponse({"error": NOT_SUPPORTED_MESSAGE}, status_code=503)
+
+    @app.exception_handler(ConversationBusy)
+    async def conversation_busy(_: Request, exc: ConversationBusy):  # the client retries with the same request_id
+        log.info("conversation busy", extra={"reason": str(exc)[:200]})
+        return JSONResponse({"error": BUSY_MESSAGE}, status_code=409)
+
+    @app.exception_handler(RequestReused)
+    async def request_reused(_: Request, exc: RequestReused):
+        return JSONResponse({"error": REUSED_MESSAGE}, status_code=422)
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error(_: Request, exc: StarletteHTTPException):
