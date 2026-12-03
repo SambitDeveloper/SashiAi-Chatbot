@@ -133,8 +133,10 @@ async def stats(service: QueryService = Depends(get_service)) -> dict:
     gate = service.gate
     return {
         **s.__dict__,
-        "cacheEntries": len(service.cache),
-        "cacheHits": service.cache.hits,
+        # the failure cache: questions the model already failed on, answered again with no model call (the exact-plan
+        # cache these keys used to report was replaced by the semantic plan cache on 2026-11-18)
+        "cacheEntries": len(service.failures),
+        "cacheHits": service.failures.hits,
         "topicCheck": {
             "enabled": gate is not None,
             "ready": bool(gate and gate.ready),

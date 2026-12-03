@@ -84,3 +84,14 @@ def test_query_responses_are_logged_exactly_as_returned_only_when_enabled(settin
 def test_response_logging_is_refused_in_production():
     with pytest.raises(ValueError, match="not allowed in production"):
         Settings(_env_file=None, environment="production", llm_enabled=False, log_api_responses=True)
+
+
+def test_stats_endpoint(settings, repo):
+    """GET /api/stats answers (it failed with 500 from 2026-11-18 to 2026-12-03: it read a removed cache)."""
+    with client_for(settings, repo) as c:
+        r = c.get("/api/stats")
+        assert r.status_code == 200
+        body = r.json()
+        assert {"queries", "cancelled", "cacheEntries", "cacheHits", "topicCheck"} <= set(body)
+        assert body["cancelled"] == 0 and body["cacheEntries"] == 0
+
