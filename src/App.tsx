@@ -5,8 +5,10 @@ import { InspectorDrawer } from './components/InspectorDrawer';
 import { DatabaseModal } from './components/DatabaseModal';
 import { ArchitectureModal } from './components/ArchitectureModal';
 import { ChatMessage, ConversationTurn, QueryExecutionResult } from './types/resident';
-import { ApiError, ApiMeta, api, hasCredentials, newRequestId, newSessionId, setCredentials } from './api/client';
-import { SendHorizontal, Shield, Users, Tag, Calendar, ArrowRight, X } from 'lucide-react';
+import { ApiError, ApiMeta, api, hasCredentials, newSessionId, setCredentials } from './api/client';
+import { Shield, Users, Tag, Calendar, ArrowRight } from 'lucide-react';
+import { ChatComposer } from './components/ChatComposer';
+import { useQueryRunner } from './hooks/useQueryRunner';
 import { BotAvatar } from './components/Avatars';
 
 const timeNow = () => new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -95,7 +97,6 @@ export default function App() {
   const [messages, setMessages] = useState<ChatMessage[]>(() => [welcomeMessage(null)]);
 
   const [inputValue, setInputValue] = useState('');
-  const [isProcessing, setIsProcessing] = useState(false);
   const [selectedTrace, setSelectedTrace] = useState<QueryExecutionResult | null>(null);
   const [isInspectorOpen, setIsInspectorOpen] = useState(false);
   const [isDatabaseOpen, setIsDatabaseOpen] = useState(false);
@@ -108,6 +109,8 @@ export default function App() {
   const [accessToken, setAccessToken] = useState<string>(() => readSession('chat-access-token'));
   const [facilityId, setFacilityId] = useState<string>(() => readSession('chat-facility-id'));
   setCredentials(accessToken, facilityId); // every api.* call from here on sends them (api/client.ts)
+  // one question at a time, stoppable (hooks/useQueryRunner.ts); session id only when the server has no memory
+  const runner = useQueryRunner(memoryOn ? undefined : sessionId);
 
   useEffect(() => {
     writeSession('chat-access-token', accessToken);
@@ -146,7 +149,7 @@ export default function App() {
       return;
     }
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, isProcessing]);
+  }, [messages, runner.running]);
 
   /** The next older page of the conversation, shown above what is already on screen. */
   const loadOlderMessages = async () => {
@@ -166,16 +169,21 @@ export default function App() {
 
   const handleSendMessage = async (textToSend?: string) => {
     const query = (textToSend || inputValue).trim();
-    if (!query || isProcessing) return;
+    if (!query || runner.running) return;
 
     const userMessage: ChatMessage = { id: `user-${Date.now()}`, sender: 'user', timestamp: timeNow(), content: query };
     setMessages(prev => [...prev, userMessage]);
     setInputValue('');
-    setIsProcessing(true);
 
-    try {
-      // one id per message: a retry of this message (network error, 409) is answered once by the server
-      const executionResult = await api.query(query, newRequestId(), memoryOn ? undefined : sessionId);
+    const outcome = await runner.run(query);
+    if (outcome.kind === 'stopped') {
+      // the question stays in the chat, marked as stopped; its text comes back only into an EMPTY field
+      setMessages(prev => [...prev, systemMessage('Stopped', 'You stopped this question.')]);
+      setInputValue(current => (current.trim() ? current : query));
+    } else if (outcome.kind === 'failed') {
+      setMessages(prev => [...prev, systemMessage('Request failed', outcome.message, { needsClarification: true })]);
+    } else {
+      const executionResult = outcome.result;
       const botMessage: ChatMessage = {
         id: `bot-${Date.now()}`,
         sender: 'assistant',
@@ -187,11 +195,6 @@ export default function App() {
       setSelectedTrace(executionResult);
       setTotalTokensUsed(prev => prev + (executionResult.tokensConsumed || 0));
       setTotalQueriesRun(prev => prev + 1);
-    } catch (err) {
-      const msg = err instanceof ApiError ? err.message : 'Something went wrong. Please try again.';
-      setMessages(prev => [...prev, systemMessage('Request failed', msg, { needsClarification: true })]);
-    } finally {
-      setIsProcessing(false);
     }
   };
 
@@ -286,7 +289,7 @@ export default function App() {
           ))}
 
           {/* Typing / Processing Indicator */}
-          {isProcessing && (
+          {runner.running && (
             <div className="flex items-end gap-3 mb-6" role="status" aria-live="polite">
               <BotAvatar />
               <div className="bg-white border border-brand-100 rounded-2xl rounded-bl-md px-4 py-3 shadow-bubble flex items-center gap-3 text-xs text-slate-500">
@@ -295,7 +298,7 @@ export default function App() {
                   <span className="w-2 h-2 bg-brand-300 rounded-full animate-bounce [animation-delay:-0.15s]"></span>
                   <span className="w-2 h-2 bg-brand-200 rounded-full animate-bounce"></span>
                 </div>
-                <span>Understanding your question…</span>
+                <span>{runner.stopping ? 'Stopping…' : 'Understanding your question…'}</span>
               </div>
             </div>
           )}
@@ -326,48 +329,14 @@ export default function App() {
             className="w-36 px-3 py-1.5 rounded-full border border-brand-100 bg-white"
           />
         </div>
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            handleSendMessage();
-          }}
-          className="max-w-6xl mx-auto"
-        >
-          {/* Rounded message field with the send button inside it */}
-          <div className="relative flex items-center bg-white border border-brand-100 rounded-full shadow-float focus-within:border-brand-500 focus-within:ring-4 focus-within:ring-brand-100 transition-all">
-            <input
-              id="chat-input"
-              type="text"
-              value={inputValue}
-              onChange={(e) => setInputValue(e.target.value)}
-              placeholder="Type your message… e.g. active residents of Nurse Sarah Jenkins in memory care"
-              maxLength={500}
-              disabled={isProcessing}
-              aria-label="Your question"
-              className="flex-1 min-w-0 pl-6 pr-2 py-3.5 bg-transparent rounded-full text-sm text-slate-800 placeholder-slate-400 focus:outline-none disabled:opacity-50"
-            />
-            {inputValue.trim() && (
-              <button
-                type="button"
-                onClick={() => setInputValue('')}
-                className="shrink-0 w-8 h-8 mr-1 rounded-full flex items-center justify-center text-slate-400 hover:text-slate-600 hover:bg-slate-100 transition-colors cursor-pointer"
-                title="Clear"
-                aria-label="Clear the message"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            )}
-            <button
-              type="submit"
-              disabled={!inputValue.trim() || isProcessing}
-              className="shrink-0 w-11 h-11 mr-1.5 rounded-full bg-gradient-to-br from-brand-500 to-brand-700 text-white flex items-center justify-center shadow-bubble hover:brightness-110 transition disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-              title="Send"
-              aria-label="Send"
-            >
-              <SendHorizontal className="w-5 h-5" />
-            </button>
-          </div>
-        </form>
+        <ChatComposer
+          value={inputValue}
+          onChange={setInputValue}
+          onSend={() => void handleSendMessage()}
+          onStop={runner.stop}
+          running={runner.running}
+          stopping={runner.stopping}
+        />
 
         <div className="max-w-6xl mx-auto flex items-center justify-between text-[11px] text-slate-400 mt-2 px-2">
           <span>Answers are computed from resident records · no external AI service is used</span>

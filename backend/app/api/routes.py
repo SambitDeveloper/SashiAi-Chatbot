@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 
+from app.api.cancellation import caller_key, registry_for
 from app.auth.guard import AccessDenied
 from app.auth.identity import AuthError, principal_from_caller
 from app.auth.principal import SYSTEM, Principal
@@ -151,13 +152,40 @@ async def query(
 ) -> dict:
     # owner after principal: snf_mcp has accepted this request's token before its `sub` names a conversation
     memory = request.app.state.memory
-    if memory is not None and owner is not None:
-        result = await memory.ask(owner, body.request_id or new_request_id(), body.query, principal)
-    else:
-        result = await service.handle(body.query, body.session_id, principal=principal)
+    request_id = body.request_id or new_request_id()  # without the client's id it can be stopped only by disconnect
+
+    async def answer() -> dict:
+        if memory is not None and owner is not None:
+            return await memory.ask(owner, request_id, body.query, principal)
+        return await service.handle(body.query, body.session_id, principal=principal)
+
+    # runs as a cancellable task: POST /api/query/cancel or a client disconnect stops it (api/cancellation.py)
+    run = await registry_for(request.app).run((caller_key(owner, principal), request_id), request, answer)
+    if run.cancelled:
+        return {"cancelled": True, "requestId": request_id}
+    result = run.result
     if settings.log_api_responses:  # the exact JSON the UI renders (src/types/resident.ts QueryExecutionResult)
         log.info("api response", extra={"path": "/api/query", "response": result})
     return result
+
+
+class CancelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    request_id: str = Field(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+@protected.post("/query/cancel")
+@limiter.limit(lambda: _rate_limit())
+async def cancel_query(
+    request: Request, body: CancelRequest, principal: Principal = Depends(get_principal),
+    owner: Owner | None = Depends(get_owner),
+) -> dict:
+    """Stop the caller's own running question `request_id`. "cancelled": it stopped (its lock is released before this
+    returns); "finished": too late, the answer is on its way; "unknown": no such request of this caller (yet). A stop
+    that arrives before its question registered is remembered briefly and stops it on arrival."""
+    state = await registry_for(request.app).cancel((caller_key(owner, principal), body.request_id), source="user")
+    log.info("query cancel requested", extra={"request_id": body.request_id, "state": state})
+    return {"state": state, "requestId": body.request_id}
 
 
 @protected.get("/conversation")

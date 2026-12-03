@@ -78,6 +78,8 @@ log = logging.getLogger(__name__)
 
 _RESIDENT_ID = re.compile(r"\bRES[-_ ]?\d{3,6}\b", re.IGNORECASE)
 _REQUEST_INDEX: "ContextVar[EntityIndex | None]" = ContextVar("request_index", default=None)
+# the Turn of the question being handled in this task: read only to report what a stopped question had used
+_ACTIVE_TURN: "ContextVar[Turn | None]" = ContextVar("active_turn", default=None)
 _REQUEST_IR_VERSION = "request-ir-v3"
 # What a stored plan template's meaning depends on besides the vocabulary: the plan model and the resident view mapping.
 # Any change here makes every stored template incompatible (semantic_cache.Compatibility).
@@ -328,8 +330,12 @@ class QueryService(PlanningStages, ModelInput, FastAnswers, ResultShaping):
         trace = StepTrace(query_id, log)
         trace.record("receive_question", "received", chars=len(question),
                      in_conversation=bool(session_id) or record is not None)  # fmt: skip
+        turn_token = _ACTIVE_TURN.set(None)
         try:
             result = await self._handle(question, session_id, query_id, trace, record)
+        except asyncio.CancelledError as exc:  # stopped by the user or a disconnect (api/cancellation.py)
+            self._report_cancelled(query_id, trace, received, exc)
+            raise  # never swallowed: whoever cancelled the task decides what the client gets
         except (SessionExpired, SourceUnreachable, CallerRefused):
             raise  # not about the question: the API answers 401 / 503 / 403 (app/api/errors.py)
         except NotSupported as exc:  # allowed, but the caller's tools cannot provide it: a data limitation
@@ -345,6 +351,8 @@ class QueryService(PlanningStages, ModelInput, FastAnswers, ResultShaping):
             log.info("query completed", extra={"query_id": query_id, "outcome": "failed", "error": type(exc).__name__,
                                                "total_ms": round((time.perf_counter() - received) * 1000)})  # fmt: skip
             raise
+        finally:
+            _ACTIVE_TURN.reset(turn_token)
         # One summary line per question: total time from receiving the question to the finished response (every stage,
         # including model calls, retries and the database), plus where the time went. No question text or names.
         response = result.get("response") or {}
@@ -362,6 +370,23 @@ class QueryService(PlanningStages, ModelInput, FastAnswers, ResultShaping):
         )
         return result
 
+    def _report_cancelled(self, query_id: str, trace: StepTrace, received: float, exc: asyncio.CancelledError) -> None:
+        """One log line and the step trace's outcome for a stopped question: where it stopped and what it had used.
+        Tokens are those of COMPLETED model calls; a Bedrock request in flight when it stopped may still be billed."""
+        t = _ACTIVE_TURN.get()
+        stage = trace.current_step
+        calls = t.calls.trace() if t is not None else {}
+        model_calls = t.usage.calls if t is not None else 0
+        self.stats.cancelled += 1
+        trace.finish("cancelled", stage=stage, model_calls=model_calls, **calls)
+        log.info("query cancelled", extra={
+            "query_id": query_id, "source": exc.args[0] if exc.args else None, "stage": stage,
+            "model_calls_attempted": calls.get("model_calls_attempted", 0),
+            "model_calls_succeeded": calls.get("model_calls_succeeded", 0),
+            "tokens_consumed": t.usage.total if t is not None else 0,
+            "latency_ms": round((time.perf_counter() - received) * 1000),
+        })  # fmt: skip
+
     async def _handle(
         self, question: str, session_id: str | None, query_id: str, trace: StepTrace, record: TurnRecord | None = None
     ) -> dict[str, Any]:
@@ -375,6 +400,7 @@ class QueryService(PlanningStages, ModelInput, FastAnswers, ResultShaping):
             if binding.question:
                 question, record.bound = binding.question, list(binding.bound)
         t = self._prepare(question, session_id, query_id, trace, record)  # 02 mask · 03 structure · 04 memory
+        _ACTIVE_TURN.set(t)
         if collections_named(question):  # beds, rides, care conferences ... (the collection registry)
             mask = self._collection_mask(t)  # people's names hidden: "Sam Driver" names no ride
             for name in collections_named(mask.model_text or mask.text):  # the one that explains every word answers

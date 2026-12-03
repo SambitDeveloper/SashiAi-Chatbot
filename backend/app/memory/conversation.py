@@ -11,8 +11,12 @@ ask(owner, request_id, question, principal):
   11 commit (fenced, inside the lease), then finalize
 Memory unavailable before step 09: the question is still answered, unsaved; a back-reference is asked about instead.
 Memory unavailable after the answer exists: the answer is returned, marked unsaved.
+Stopped (api/cancellation.py): before or during the pipeline the lock is released at once and nothing is saved
+(the turn is only marked abandoned); once saving has started it completes, and the request ends as "finished".
 """
 
+import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -85,13 +89,16 @@ class ConversationMemory:
             if turn.status == "abandoned":
                 await self.store.reopen(turn)
         try:
-            leased = await self._lease(conversation, turn)  # 03
+            leased = await self._lease_releasing_if_stopped(conversation, turn)  # 03
         except MemoryUnavailable as exc:
             return await self._without_memory(question, principal, exc)
         try:
             if turn.status == "prepared" and turn.from_version == leased.version and turn.payload is not None:
                 return await self._commit_prepared(leased, turn, principal)  # a crash after prepare: no re-run
             return await self._answer(leased, turn, question, principal)
+        except asyncio.CancelledError:  # stopped (api/cancellation.py): free the lock now, save nothing, let it through
+            await asyncio.shield(self._release(leased, turn))
+            raise
         except (ConversationBusy, RequestReused):
             raise
         except (MemoryUnavailable, TamperedData) as exc:  # key service, or the look-back, failed before the pipeline
@@ -106,6 +113,20 @@ class ConversationMemory:
             await self.store.release(leased.id, turn, leased.fence)
         except MemoryUnavailable:
             pass  # the sweeper abandons it later
+
+    async def _lease_releasing_if_stopped(self, conversation: Conversation, turn: StoredTurn) -> Conversation:
+        """Step 03, completed even when the question is stopped meanwhile: a lease granted to a stopped question is
+        released at once, so the user's next message never waits for it to expire (409)."""
+        lease = asyncio.ensure_future(self._lease(conversation, turn))
+        try:
+            return await asyncio.shield(lease)
+        except asyncio.CancelledError:
+            leased = None
+            with contextlib.suppress(Exception):  # busy / unavailable: nothing was granted, nothing to release
+                leased = await lease
+            if leased is not None:
+                await self._release(leased, turn)
+            raise
 
     async def _lease(self, conversation: Conversation, turn: StoredTurn) -> Conversation:
         for _ in range(2):  # once more after finalizing a predecessor another request committed meanwhile
@@ -132,6 +153,18 @@ class ConversationMemory:
             disclosures=disclosures_of(record), followup=record.followup,
             bound=[{"kind": b["kind"], "label": b["label"]} for b in record.bound],
         )  # fmt: skip
+        # Once the answer exists, saving it runs to completion: a stop arriving now is too late (the request ends as
+        # "finished"), and a turn is never left half-written.
+        save = asyncio.ensure_future(self._save(conversation, turn, key, payload))
+        try:
+            return await asyncio.shield(save)
+        except asyncio.CancelledError:
+            _absorb_stop()
+            return await save
+
+    async def _save(self, conversation: Conversation, turn: StoredTurn, key: bytes,
+                    payload: TurnPayload) -> dict[str, Any]:  # fmt: skip
+        """Steps 10-11: prepare (encrypted), commit (fenced, inside the lease), finalize."""
         try:
             await self.store.prepare(turn.id, conversation.fence, conversation.version,
                                      encrypt_payload(key, conversation.id, turn.id, payload.as_dict()))  # 10 fmt: skip
@@ -153,10 +186,20 @@ class ConversationMemory:
         re-checked against the caller's current access, then committed; nothing is executed again."""
         key = await self.deks.key(conversation.id, conversation.wrapped_dek)
         payload = TurnPayload.from_dict(decrypt_payload(key, conversation.id, turn.id, turn.payload or {}))
-        seq = await self.store.commit(conversation.id, conversation.version, turn.id, conversation.fence)
-        if seq is None:
-            raise ConversationBusy("another message of this conversation is being answered")
-        await self.store.finalize(conversation.id, turn.id, seq)
+
+        async def commit() -> int:
+            seq = await self.store.commit(conversation.id, conversation.version, turn.id, conversation.fence)
+            if seq is None:
+                raise ConversationBusy("another message of this conversation is being answered")
+            await self.store.finalize(conversation.id, turn.id, seq)
+            return seq
+
+        committing = asyncio.ensure_future(commit())  # like _save: once committing, it completes
+        try:
+            seq = await asyncio.shield(committing)
+        except asyncio.CancelledError:
+            _absorb_stop()
+            seq = await committing
         return await self._shown(conversation, payload, principal, turn.created_at, seq)
 
     async def _replay(self, conversation: Conversation, turn: StoredTurn, principal: Principal) -> dict[str, Any]:
@@ -226,6 +269,14 @@ class ConversationMemory:
                           "hidden": hidden})  # fmt: skip
         return {"enabled": True, "available": True, "turns": items, "hasMore": has_more,
                 "before": turns[-1].seq if turns and has_more else None}  # fmt: skip
+
+
+def _absorb_stop() -> None:
+    """A stop that arrived while a turn was being saved: the save completes and the request ends normally ("finished").
+    Only a stop of THIS task is absorbed; a failure raised inside the save still propagates when it is awaited."""
+    task = asyncio.current_task()
+    if task is not None and task.cancelling():
+        task.uncancel()
 
 
 def _annotated(result: dict[str, Any], *, memory: str, saved: bool, bound: list[dict[str, str]],

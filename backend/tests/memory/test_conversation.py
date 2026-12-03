@@ -157,6 +157,11 @@ async def test_a_message_while_another_holds_the_lease_is_busy(mem):
         await ask(memory, "Who is Eleanor Vance?")
 
 
+class ProcessDied(BaseException):
+    """Test-only crash signal: the process dies mid-turn. Not an Exception (no error handler runs) and not
+    asyncio.CancelledError (a cancel is a handled stop since feature/stop-query, not a crash)."""
+
+
 def _fail_commit_once(memory, monkeypatch, exc: BaseException) -> None:
     real_commit = memory.store.commit
     failed = []
@@ -186,10 +191,10 @@ async def test_a_crash_after_prepare_is_committed_on_retry_without_running_again
     """The process dies between prepare and commit (no error handler runs): the turn stays prepared, holding a lease
     that expires. The retry with the same request_id commits the prepared answer; nothing is executed again."""
     memory, model = mem
-    _fail_commit_once(memory, monkeypatch, asyncio.CancelledError())  # not an Exception: the handler cannot run
+    _fail_commit_once(memory, monkeypatch, ProcessDied())  # a crash, not a stop: no handler runs
     memory.store.lease_ms = 50
     request_id = rid()
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(ProcessDied):
         await ask(memory, "Who is Eleanor Vance?", request_id=request_id)
     await asyncio.sleep(0.1)  # the dead process's lease expires
     memory.store.lease_ms = 60_000
