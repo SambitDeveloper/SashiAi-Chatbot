@@ -20,6 +20,7 @@ from app.api.middleware import add_middleware
 from app.api.routes import limiter, protected, public
 from app.bootstrap import (
     build_intent_router,
+    build_memory,
     build_repository,
     build_semantic_cache,
     build_topic_gate,
@@ -70,6 +71,14 @@ def create_app(
             repository, model, settings, gate=topic_gate, intent_router=intent_router, semantic_cache=semantic_cache
         )
         await service.start()
+        memory = build_memory(settings, service)  # conversation memory (app/memory); None when MEMORY_ENABLED=false
+        sweeper_task = None
+        if memory is not None:
+            from app.memory.sweeper import run_sweeper
+
+            await memory.start()
+            sweeper_task = asyncio.create_task(run_sweeper(memory.store, settings.memory_lease_seconds))
+        app.state.memory = memory
         # Warm the local model's prompt cache in the background (a cold first read of the prompt takes minutes on a
         # CPU), then keep watching: if llama-server restarts, its cache is empty again and is re-warmed automatically.
         async def warm_and_watch():
@@ -98,10 +107,12 @@ def create_app(
             },
         )
         yield
-        for task in (gate_task, router_task, warm_task, cache_connect_task):
+        for task in (gate_task, router_task, warm_task, cache_connect_task, sweeper_task):
             if task and not task.done():
                 task.cancel()
         await service.stop()
+        if memory is not None:
+            await memory.stop()
         if semantic_cache is not None:
             await semantic_cache.drain()
             await semantic_cache.store.close()
@@ -118,6 +129,7 @@ def create_app(
         openapi_url="/api/openapi.json",
     )
     app.state.limiter = limiter
+    app.state.memory = None  # set at startup when MEMORY_ENABLED
     add_middleware(app, settings)
     add_error_handlers(app)
     app.include_router(public)

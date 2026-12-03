@@ -32,14 +32,101 @@ app/
   data/            repositories: snf_mcp (the only production source; staff_tools.yaml), resident view, in-memory
   nlu/             rule-based language understanding, no model: masking, grammar, fast path, RequestIR compiler
   llm/             model clients (local Qwen, Bedrock), the translator contract and the prompt
+  memory/          conversation memory: one encrypted conversation per user (see "Conversation memory")
   engine/          the question pipeline (steps 01-19, engine/steps.py)
                    service.py (QueryService) + planning, model_input, fast_answers, results, turn, messages
                    resolver, grounding, executor, responder, describe, people, semantic_cache, phraser
 ```
 
 Layers, lowest first; a package imports only from packages before it (no cycles):
-`core`, `schema`, `domain`, `auth`, `data`, `nlu`, `llm`, `engine`, `api`, then `bootstrap` and `main`. Tests mirror these folders (`tests/<package>/`), with end-to-end and golden-snapshot checks in
+`core`, `schema`, `domain`, `auth`, `data`, `nlu`, `llm`, `engine`, `memory`, `api`, then `bootstrap` and `main`. Tests mirror these folders (`tests/<package>/`), with end-to-end and golden-snapshot checks in
 `tests/regression/` and fixtures in `tests/data/`.
+
+## Conversation memory (`app/memory`, off unless `MEMORY_ENABLED=true`)
+
+Each user has ONE ongoing conversation per facility. Follow-ups such as "Who is her care manager?" are understood from
+the people the last turns were about, and the chat page shows the same conversation every time.
+
+- **Owner:** HMAC-SHA256(`MEMORY_USER_KEY_SECRET`, Cognito `sub`) + facility, derived on the server from the access token
+  snf_mcp accepted. The browser stores nothing and never names a conversation.
+- **Storage:** a dedicated MongoDB database (`MEMORY_MONGODB_URI`, `MEMORY_DATABASE`, a user with readWrite on it):
+  `conversations` (unique per owner) and `turns`. Each turn's question, answer, mentions and follow-up state are
+  encrypted with AES-256-GCM under the conversation's own random data key (envelope encryption). Only ciphertext and
+  the WRAPPED data key are stored; see "Master keys" below.
+- **Retention:** TTL indexes delete each turn `MEMORY_RETENTION_DAYS` (5) after it was sent, and an idle conversation
+  5 days after its last message. Copies in database backups remain until those backups expire.
+- **Back-references:** "he / she / him / her / his", "that resident", "that staff member" look back at most
+  `MEMORY_LOOKBACK_TURNS` (20) turns within `MEMORY_LOOKBACK_HOURS` (24). Exactly one person fits → used (the model
+  still sees only a placeholder); several, none, or no longer visible to the user → the user is asked. Gender is never
+  used. "That ride" / "that conference" are asked about in v1. List follow-ups ("how many of them …") keep using the
+  previous plan, now stored with the conversation.
+- **Exactly once:** the UI sends a `request_id` per message; a retry with the same id is answered once (replayed after
+  an access re-check). A fenced lease per conversation stops two answers being saved over each other (`409` → the UI
+  retries); a crash between saving and committing is recovered on retry, and a background sweeper settles the rest.
+- **History:** `GET /api/conversation?before=<seq>` returns the latest turns (20) and older pages. Every stored answer
+  is re-checked against the user's current access; anything they can no longer see is replaced by
+  "Hidden because your access has changed".
+- **Memory unavailable:** stand-alone questions are still answered (not saved); back-references are asked about.
+
+### Master keys (application-managed, no external key service)
+
+Each environment has its own 32-byte random master key. It wraps (AES-256-GCM) every conversation's data key; the
+wrapped key records `alg`, key version `kv`, environment `scope` and a non-secret key id `kid`, and the scope and
+version are authenticated, so data from one environment never opens in another even if a key were reused by mistake.
+The backend refuses to start when memory is on and the key is missing, malformed, not random-looking, or a
+development key in production. Nothing is ever stored unencrypted. (Another provider such as AWS KMS can be added
+later behind `KeyProvider` in `app/memory/keys.py`.)
+
+| Variable | Local development | Staging | Production |
+|---|---|---|---|
+| `MEMORY_ENABLED` | `true` | `true` | `true` |
+| `MEMORY_MONGODB_URI` | local or Atlas URI | staging Atlas URI (secret) | production Atlas URI (secret) |
+| `MEMORY_DATABASE` | e.g. `sashiai_memory` | staging database | production database |
+| `MEMORY_KEY_SCOPE` | `development` | `staging` | `production` (needs `ENVIRONMENT=production`) |
+| `MEMORY_MASTER_KEYS` | `v1:<key>` (any generated key) | `v1:<staging key>` (secret) | `v1:<production key>` (secret) |
+| `MEMORY_MASTER_KEY_VERSION` | only during a rotation | only during a rotation | only during a rotation |
+| `MEMORY_USER_KEY_SECRET` | any 32+ characters | its own random value (secret) | its own random value (secret) |
+
+`MEMORY_KMS_KEY_ID` and `MEMORY_LOCAL_MASTER_KEY` are no longer used: the backend refuses to start while either is set.
+
+**Provisioning a key** (once per environment, on an admin machine, never on a shared screen):
+
+```bash
+uv run python -m scripts.memory_keys generate --version v1      # prints v1:<base64>; nothing is saved
+python3 -c "import secrets; print(secrets.token_urlsafe(48))"    # MEMORY_USER_KEY_SECRET
+```
+
+Put the values straight into that environment's secret mechanism and nowhere else:
+- a server env file readable only by the service, e.g. `/etc/sashiai/memory.env` with `chmod 600`, owned by the
+  service user, loaded with `docker run --env-file /etc/sashiai/memory.env …` or systemd `EnvironmentFile=`;
+- or the hosting platform's secret variables (GitHub Actions / ECS task secrets / similar).
+
+Never commit them, never put them in `backend/.env` that is copied around, never bake them into an image
+(`.dockerignore` already excludes `.env*`), and never log them (the app logs only `key_scope`, `key_version` and
+`key_id`). Generate staging and production keys separately; never copy one to the other.
+
+**Backup and restore.** Losing the master key makes every stored conversation in that environment unreadable (the
+app then answers without history, it never shows plaintext). Keep an offline copy of each environment's
+`MEMORY_MASTER_KEYS` and `MEMORY_USER_KEY_SECRET` in your password manager or a sealed vault entry with two people able
+to reach it. To restore a server, put the same values back into its secret mechanism and restart; existing
+conversations decrypt as before. Conversations only live 5 days, so a lost key costs at most 5 days of history.
+
+**Rotation** (yearly, when a person with access leaves, or on suspected exposure):
+1. `generate --version v2`; set `MEMORY_MASTER_KEYS=v2:<new>,v1:<old>` and `MEMORY_MASTER_KEY_VERSION=v2` on every
+   instance; restart. New conversations use v2; v1 still decrypts the old ones.
+2. `uv run python -m scripts.memory_keys status` shows how many conversations each version wraps;
+   `uv run python -m scripts.memory_keys rewrap` re-wraps them all to v2 (only the wrapped key changes, payloads are
+   untouched; safe while the app runs).
+3. When `status` reports 0 conversations on v1, remove v1 (`MEMORY_MASTER_KEYS=v2:<new>`) and restart. Keep the old
+   key in the offline backup until your database backups older than the rotation have expired.
+
+**Deletion guarantee (honest version).** Expired turns and conversations are removed from the live database by TTL.
+Copies inside database backups remain until those backups expire, and they stay decryptable for as long as the master
+key that wrapped them is kept (including in the offline backup). This is NOT cryptographic deletion: a backup plus its
+key can be read. Shorter backup retention and retiring old keys after rotation narrow that window.
+
+Tests needing MongoDB run when `MEMORY_TEST_MONGODB_URI` is set, e.g.
+`docker run -d -p 27019:27017 mongo:7` and `MEMORY_TEST_MONGODB_URI=mongodb://127.0.0.1:27019 uv run pytest tests/memory`.
 
 ## Run locally
 

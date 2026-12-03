@@ -1,11 +1,11 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect } from 'react';
 import { Header } from './components/Header';
 import { ChatMessageItem } from './components/ChatMessageItem';
 import { InspectorDrawer } from './components/InspectorDrawer';
 import { DatabaseModal } from './components/DatabaseModal';
 import { ArchitectureModal } from './components/ArchitectureModal';
-import { ChatMessage, QueryExecutionResult } from './types/resident';
-import { ApiError, ApiMeta, api, hasCredentials, newSessionId, setCredentials } from './api/client';
+import { ChatMessage, ConversationTurn, QueryExecutionResult } from './types/resident';
+import { ApiError, ApiMeta, api, hasCredentials, newRequestId, newSessionId, setCredentials } from './api/client';
 import { SendHorizontal, Shield, Users, Tag, Calendar, ArrowRight, X } from 'lucide-react';
 import { BotAvatar } from './components/Avatars';
 
@@ -50,6 +50,19 @@ function welcomeMessage(meta: ApiMeta | null): ChatMessage {
   );
 }
 
+/** Stored turns of the user's conversation → chat messages (question, then the answer as it may be shown now). */
+function turnsToMessages(turns: ConversationTurn[]): ChatMessage[] {
+  return turns.flatMap(turn => {
+    const at = new Date(turn.at);
+    const time = isNaN(at.getTime()) ? '' : at.toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+    return [
+      { id: `hist-q-${turn.seq}`, sender: 'user' as const, timestamp: time, content: turn.question },
+      { id: `hist-a-${turn.seq}`, sender: 'assistant' as const, timestamp: time, content: turn.result.response.summaryText,
+        execution: turn.result }
+    ];
+  });
+}
+
 /** sessionStorage can be blocked (private windows, embedded views): never let that break the page. */
 function readSession(key: string): string {
   try {
@@ -70,7 +83,15 @@ function writeSession(key: string, value: string): void {
 
 export default function App() {
   const [meta, setMeta] = useState<ApiMeta | null>(null);
-  const [sessionId, setSessionId] = useState<string>(() => newSessionId());
+  // Follow-up context for this page view, used only when the server has no conversation memory (memoryOn === false)
+  const [sessionId] = useState<string>(() => newSessionId());
+  // The server keeps ONE conversation per user (found from the login; the browser stores nothing):
+  // null = not known yet, then whether memory is on, and where the next older page starts.
+  const [memoryOn, setMemoryOn] = useState<boolean | null>(null);
+  const [historyBefore, setHistoryBefore] = useState<number | null>(null);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const mainRef = useRef<HTMLElement>(null);
+  const keepScrollFrom = useRef<number | null>(null); // scrollHeight before older messages were added on top
   const [messages, setMessages] = useState<ChatMessage[]>(() => [welcomeMessage(null)]);
 
   const [inputValue, setInputValue] = useState('');
@@ -97,6 +118,18 @@ export default function App() {
       .then(m => {
         setMeta(m);
         setMessages(prev => (prev.length === 1 ? [welcomeMessage(m)] : prev));
+        return api.conversation();
+      })
+      .then(page => {
+        setMemoryOn(page.enabled);
+        if (!page.enabled) return;
+        setHistoryBefore(page.hasMore ? page.before : null);
+        const restored = turnsToMessages(page.turns);
+        setMessages(prev => [prev[0], ...restored]);
+        if (!page.available) {
+          setMessages(prev => [...prev, systemMessage('Earlier messages unavailable',
+            'Your earlier messages can\'t be loaded right now. New questions still work.')]);
+        }
       })
       .catch((err: unknown) => {
         const msg = err instanceof ApiError ? err.message : 'Cannot reach the server.';
@@ -104,10 +137,32 @@ export default function App() {
       });
   }, [accessToken, facilityId]);
 
-  // Auto-scroll to bottom of messages
-  useEffect(() => {
+  // Auto-scroll to the newest message, except when older messages were just added on top: then keep the view still
+  useLayoutEffect(() => {
+    const main = mainRef.current;
+    if (keepScrollFrom.current !== null && main) {
+      main.scrollTop += main.scrollHeight - keepScrollFrom.current;
+      keepScrollFrom.current = null;
+      return;
+    }
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isProcessing]);
+
+  /** The next older page of the conversation, shown above what is already on screen. */
+  const loadOlderMessages = async () => {
+    if (historyBefore === null || loadingHistory) return;
+    setLoadingHistory(true);
+    try {
+      const page = await api.conversation(historyBefore);
+      keepScrollFrom.current = mainRef.current?.scrollHeight ?? null;
+      setMessages(prev => [prev[0], ...turnsToMessages(page.turns), ...prev.slice(1)]);
+      setHistoryBefore(page.hasMore ? page.before : null);
+    } catch {
+      /* older messages stay where they are; scrolling up again retries */
+    } finally {
+      setLoadingHistory(false);
+    }
+  };
 
   const handleSendMessage = async (textToSend?: string) => {
     const query = (textToSend || inputValue).trim();
@@ -119,7 +174,8 @@ export default function App() {
     setIsProcessing(true);
 
     try {
-      const executionResult = await api.query(query, sessionId);
+      // one id per message: a retry of this message (network error, 409) is answered once by the server
+      const executionResult = await api.query(query, newRequestId(), memoryOn ? undefined : sessionId);
       const botMessage: ChatMessage = {
         id: `bot-${Date.now()}`,
         sender: 'assistant',
@@ -146,12 +202,6 @@ export default function App() {
     }
   };
 
-  const handleResetChat = () => {
-    setSessionId(newSessionId()); // new conversation: follow-up context is cleared
-    setSelectedTrace(null);
-    setMessages([welcomeMessage(meta)]);
-  };
-
   return (
     <div className="flex flex-col h-screen w-full bg-page bg-[radial-gradient(ellipse_at_top_left,_#e3edfd_0%,_transparent_55%),radial-gradient(ellipse_at_bottom_right,_#e6eefc_0%,_transparent_50%)] text-slate-800 font-sans antialiased overflow-hidden">
       {/* Top Bar adhering to Top Bar Contract */}
@@ -159,13 +209,17 @@ export default function App() {
         onOpenInspector={() => setIsInspectorOpen(true)}
         onOpenDatabase={() => setIsDatabaseOpen(true)}
         onOpenArchitecture={() => setIsArchitectureOpen(true)}
-        onResetChat={handleResetChat}
         totalTokensUsed={totalTokensUsed}
         totalResidents={meta?.totalResidents}
       />
 
       {/* Main Chat Viewport */}
-      <main className="flex-1 overflow-y-auto px-4 md:px-8 py-6 max-w-6xl w-full mx-auto flex flex-col">
+      <main
+        ref={mainRef}
+        onScroll={e => {
+          if (e.currentTarget.scrollTop < 120) void loadOlderMessages();
+        }}
+        className="flex-1 overflow-y-auto px-4 md:px-8 py-6 max-w-6xl w-full mx-auto flex flex-col">
         {/* Resident Categories Information Bar */}
         <div className="mb-6 p-4 rounded-2xl bg-white/90 border border-brand-100 shadow-bubble text-xs flex flex-col gap-2">
           {/* Categories: one line, never wraps; scrolls sideways inside the bar if the window is too narrow */}
@@ -213,6 +267,15 @@ export default function App() {
 
         {/* Message Feed */}
         <div className="flex-1 space-y-4">
+          {historyBefore !== null && (
+            <button
+              onClick={() => void loadOlderMessages()}
+              disabled={loadingHistory}
+              className="mx-auto block text-[11px] font-semibold text-brand-600 hover:text-brand-700 disabled:text-slate-400 cursor-pointer"
+            >
+              {loadingHistory ? 'Loading earlier messages…' : 'Load earlier messages'}
+            </button>
+          )}
           {messages.map(msg => (
             <ChatMessageItem
               key={msg.id}

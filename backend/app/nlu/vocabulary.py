@@ -373,6 +373,12 @@ class EntityIndex:
         family = [self._family_view(m) for m in self._family if all(w in m.tokens for w in words)]
         return {"staff": list(dict.fromkeys(staff)), "residents": residents, "family": family}
 
+    def has_staff(self, name: str, designation: str | None = None) -> bool:
+        """A staff member with exactly this name (and this designation, when given) is in this index: conversation
+        memory re-checks a stored staff mention with it before reusing or showing it."""
+        return any(r["name"] == name and (designation is None or r["designation"] == designation)
+                   for r in self._staff_rows)  # fmt: skip
+
     def people_hint(self, mask: "MaskResult") -> str | None:
         """For the model: what kind of person each person_N is — kinds and counts only, never a name."""
         persons = {**getattr(mask, "persons", {}), **getattr(mask, "model_persons", {})}

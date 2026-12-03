@@ -164,6 +164,21 @@ class ResultShaping:
                                    "capability": denied.capability if denied is not None else None}  # fmt: skip
         return result
 
+    def _reference_unresolved(
+        self, query_id: str, question: str, trace, message: str, options: list[dict[str, str]]
+    ) -> dict[str, Any]:
+        """A back-reference ("her", "that resident") the stored conversation cannot settle: several fit, none fits, or
+        memory is unavailable. The user is asked who they mean; nothing ran (no model call, no data read)."""
+        self.stats.queries += 1
+        self.stats.by_tier["direct"] += 1
+        plan = QueryPlan(action="clarify", message=message)
+        response = {"headline": "Who do you mean?", "summaryText": message, "count": 0, "needsClarification": True,
+                    **({"clarificationOptions": options} if options else {})}  # fmt: skip
+        trace.finish("clarified", tier="direct", model_calls=0, reason="back_reference")
+        latency = round((time.perf_counter() - trace.started) * 1000)
+        return self._result(query_id, question, plan, 0, 0, response, "direct", ModelUsage(), latency,
+                            validation_result="not_run", subject="person")  # fmt: skip
+
     def _gated(self, query_id: str, question: str, started: float) -> dict[str, Any]:
         self.stats.queries += 1
         self.stats.by_tier["gate"] += 1

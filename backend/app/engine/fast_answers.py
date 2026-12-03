@@ -58,7 +58,7 @@ class FastAnswers:
         one_record = bool(asked.sections) or any(a in people.ONE_PERSON_ATTRIBUTES for a, _ in asked.attributes)
         single = len(kinds) == 1 and (kinds[0] == "staff" and not one_record and len({s["name"] for s in found["staff"]}) <= 5
                                       or len(found[kinds[0]]) == 1)  # fmt: skip
-        access = None
+        access, data = None, None
         if single and asked.sections:  # app permissions of ONE staff member (yes / no per section asked)
             require(["staff_permissions"], "plan")  # not an executed plan: checked here (the gate already did)
             person = found["staff"][0]
@@ -101,6 +101,8 @@ class FastAnswers:
             }  # fmt: skip
             matched = total = 0
             subject = "staff" if kinds == ["staff"] else "person"
+        if t.record is not None:  # conversation memory: who this answer was about (app/memory)
+            t.record.plan, t.record.data = plan, data
         self.stats.queries += 1
         self.stats.by_tier["direct"] += 1
         latency = round((time.perf_counter() - t.started) * 1000)
@@ -139,6 +141,8 @@ class FastAnswers:
         except AccessDenied as exc:
             return self._access_denied(t, exc)
         response = build_response(plan, data)
+        if t.record is not None:
+            t.record.plan, t.record.data = plan, data
         t.trace.record("fast_path", "answered", method="collection", collection=spec.name)
         t.trace.finish("answered", tier="direct", model_calls=0)
         self.stats.queries += 1

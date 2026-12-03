@@ -115,6 +115,42 @@ class Turn:
     # the backend-written message when no executable plan is left (never the model's own wording)
     compile_failure: dict | None = None
     timing: dict = field(default_factory=lambda: {"resolve_ms": 0, "validate_ms": 0, "retry_ms": 0})
+    record: "TurnRecord | None" = None  # conversation memory's view of this question (None: no stored conversation)
 
     def budget_left(self) -> float:
         return self.budget_s - (time.perf_counter() - self.started)
+
+
+@dataclass
+class Binding:
+    """What conversation memory decided about a question's back-references ("her", "that resident").
+
+    No back-reference: everything empty, the question runs as typed. Bound: `question` is the question with the
+    reference replaced by the person's name, and `bound` names who it is (only that record may answer for the name).
+    Not resolvable (several fits, none, memory unavailable): `message` (+ `options`) is asked instead; nothing runs."""
+
+    question: str | None = None
+    bound: list[dict[str, str]] = field(default_factory=list)  # [{kind: resident|staff, key, label}]
+    message: str | None = None
+    options: list[dict[str, str]] = field(default_factory=list)  # [{label, query}]: the same question per person
+
+
+@dataclass
+class TurnRecord:
+    """The contract between QueryService and conversation memory (app/memory) for ONE question. The engine never
+    imports the memory package: memory fills the inputs, the service fills the outputs.
+
+    Inputs:  previous = the follow-up state of the previous turn ({request_ir, plan, persons}), instead of the
+             per-process session cache; bind = decides the question's back-references (memory/references.py).
+    Outputs: what memory stores with the turn (mentions, disclosures, the next turn's follow-up state)."""
+
+    previous: dict | None = None
+    bind: Any = None  # Callable[[str, MaskResult, EntityIndex], Binding] | None
+    # filled by the service
+    bound: list[dict[str, str]] = field(default_factory=list)
+    named: list[tuple[str, str]] = field(default_factory=list)  # (resident|staff, key) the question named unambiguously
+    plan: Any = None  # the QueryPlan that answered (None: stopped before planning)
+    data: Any = None  # its ExecutionData (None: no data read)
+    index: Any = None  # the caller's EntityIndex this question was resolved against (labels, revalidation)
+    followup: dict | None = None  # the state a list follow-up of the NEXT turn builds on
+
