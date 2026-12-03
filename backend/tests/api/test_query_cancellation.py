@@ -190,7 +190,7 @@ async def test_stop_through_the_api_ends_the_model_question_without_a_retry(sett
         r = await pending
         assert r.status_code == 200 and r.json() == {"cancelled": True, "requestId": "req-stop-0001"}
         assert len(model.calls) == 1  # no retry, nothing after the stop
-        assert app.state.service.stats.cancelled == 1  # (GET /api/stats is broken on main: a separate, known bug)
+        assert (await client.get("/api/stats")).json()["cancelled"] == 1
         again = await client.post("/api/query/cancel", json={"request_id": "req-stop-0001"})
         assert again.json()["state"] == "cancelled"  # idempotent
 
