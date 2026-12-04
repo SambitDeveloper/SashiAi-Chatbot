@@ -48,10 +48,12 @@ class BackReferenceResolver:
         self.pronouns = {str(w).lower() for w in cfg.get("person_pronouns") or []}
         self.possessives = {str(w).lower() for w in cfg.get("possessive_pronouns") or []}
         self.object_followers = {str(w).lower() for w in cfg.get("object_followers") or []}
-        nouns: dict[str, str] = {}  # noun phrase → kind
+        # noun phrase → every kind it is listed under ("person" may be a resident or a staff member, like "her")
+        nouns: dict[str, frozenset[str]] = {}
         for kind, words in (cfg.get("kind_nouns") or {}).items():
             for w in words or []:
-                nouns[" ".join(str(w).lower().split())] = kind
+                key = " ".join(str(w).lower().split())
+                nouns[key] = nouns.get(key, frozenset()) | {kind}
         # registry records read straight from the Care App (rides, conferences …): "that ride" points back to one
         self.collection_nouns: dict[str, tuple[str, str]] = {}  # word → (entity, the record's name)
         for spec in collections().values():
@@ -76,7 +78,7 @@ class BackReferenceResolver:
             for m in self._demonstrative.finditer(low):
                 noun = " ".join(m.group(1).split())
                 if noun in self._kind_of:
-                    kinds = frozenset({self._kind_of[noun]})
+                    kinds = self._kind_of[noun]
                 else:
                     kinds = frozenset({self.collection_nouns[noun][0]})
                 refs.append(BackReference(m.start(), m.end(), kinds, possessive=False))

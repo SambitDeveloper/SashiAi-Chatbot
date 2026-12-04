@@ -29,9 +29,10 @@ from app.domain.relations import (
     plan_uses_family,
 )
 from app.domain.staff import staff_config
+from app.nlu import placeholders as ph
 from app.nlu.grammar import DateMatch, NumberMatch, parse_dates, parse_number_ranges
 from app.nlu.missing_values import MissingValueDetector
-from app.nlu.projection import ProjectionDetector, value_starts
+from app.nlu.projection import ProjectionDetector, value_spans, value_starts
 from app.nlu.references import ReferenceResolver
 from app.nlu.structure import QuestionStructure
 from app.nlu.vocabulary import _TITLE_WORDS, EntityIndex, MaskResult, _name_parts
@@ -43,7 +44,15 @@ from app.schema.plan import (
     DateRange,
     QueryPlan,
 )
-from app.schema.registry import FILTER_KINDS, collection_of, output_fields, registry_fields, single_record_only
+from app.schema.registry import (
+    FILTER_KINDS,
+    anchor_form,
+    collection_of,
+    field_anchor_words,
+    output_fields,
+    registry_fields,
+    single_record_only,
+)
 
 # Words that signal date language. If one is present but grammar.parse_dates resolved nothing around it, the
 # question uses a date form we do not resolve deterministically ("3 weeks ago", "between March and May").
@@ -287,6 +296,12 @@ class Grounding:
     # Problems no model output can fix (unsupported structure, conversation context, schema/policy limits):
     # the service asks the user right away instead of retrying the model.
     blocking: list[str] = field(default_factory=list)
+    # Model display fields judged by their evidence (_ground_display_fields): question words a shown field was quoted
+    # for but that do not name it (case C, also listed in `invented`), the fields dropped as unrelated extras (case B,
+    # also listed in `fixes`), and how each judged field was decided (for the trace).
+    unexplained: list[str] = field(default_factory=list)
+    dropped_display: list[str] = field(default_factory=list)
+    display_proof: dict[str, str] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -303,6 +318,10 @@ class Grounding:
             parts.append(f"The question names {', '.join(self.missing)}: every one must be a condition.")
         if self.invented:
             parts.append(f"Remove conditions the question does not state: {', '.join(self.invented)}.")
+        if self.unexplained:
+            words = ", ".join(f'"{w}"' for w in dict.fromkeys(self.unexplained))
+            parts.append(f"The words {words} are not clear evidence for the field shown for them: show the field those "
+                         "words name (one field per quote), or list them under unsupported if no field holds them.")  # fmt: skip
         return " ".join(parts)
 
     def problems(self) -> list[str]:
@@ -525,9 +544,12 @@ def check_plan(
     reference_resolver: ReferenceResolver | None = None,
     projection_detector: ProjectionDetector | None = None,
     structure: QuestionStructure | None = None,
+    display_evidence: dict[str, list[str]] | None = None,
 ) -> Grounding:
     """previous_filters: the conversation's previous plan filters (None when there is none);
-    uses_previous: the planner says the question refines that plan."""
+    uses_previous: the planner says the question refines that plan;
+    display_evidence: a model plan's own quotes per display field (request_ir.display_evidence). None (deterministic
+    and template plans): a shown field the question's words do not name is invented, as before."""
     g = Grounding(plan)
     if not plan.is_data_query:
         return g
@@ -549,6 +571,12 @@ def check_plan(
     else:  # callers without a resolver (older tests): the previous, conservative reading
         found = re.search(r"\b(?:them|those|these|they|their)\b|\b(?:what|how) about\b", low)
         referential, trigger = bool(found), found.group(0) if found else ""
+    # A genuine back-reference to an earlier entity: the resolver found a pronoun ("their") or a demonstrative phrase
+    # ("these residents") that points back. A continuation opener alone ("and ...", "also ...") only continues the
+    # conversation; the regex fallback (no resolver) and the model's uses_previous never count.
+    back_reference = reference_resolver is not None and referential and (
+        trigger in reference_resolver.pronouns or trigger.split(" ")[0] in reference_resolver.demonstratives
+    )
     prev = (previous_filters or {}) if (uses_previous or referential) else {}
     if referential and previous_filters is None:  # no model output can say whom the user meant: ask
         g.blocking.append(f"what '{trigger}' refers to (there is no earlier question in this conversation)")
@@ -739,6 +767,18 @@ def check_plan(
         persons = {**(getattr(mask, "persons", {}) or {}), **(getattr(mask, "model_persons", {}) or {})}
         allowed |= {str(i).upper() for c in persons.values() for i in (c or {}).get("residents") or []}
         allowed |= {f"RES-{m}" for m in re.findall(r"\bres[-_ ]?(\d{3,6})\b", low)}
+        # The previous turn's people (conversation memory) may be looked up again only when ALL hold:
+        #   R1 the question genuinely refers back (back_reference: server-side, never the model's uses_previous);
+        #   R2 the question names no person of its own (a newly named person is who it is about);
+        #   R3 there is a previous turn in this conversation.
+        # Visibility, row scope and authorization are enforced later, exactly as for a named resident.
+        inherited = getattr(mask, "inherited_persons", {}) or {}
+        names_someone = bool(
+            mask.placeholders or getattr(mask, "persons", None) or getattr(mask, "model_persons", None)
+            or getattr(mask, "family", None) or re.search(r"\bres[-_ ]?\d{3,6}\b", low)
+        )
+        if inherited and back_reference and not names_someone and previous_filters is not None:
+            allowed |= {str(i).upper() for c in inherited.values() for i in (c or {}).get("residents") or []}
         for rid in plan.lookup.residents:
             display = index.display_by_id.get(rid.upper(), "")
             # a reference the question never made: a placeholder that was not masked ("resident_1" with no resident
@@ -786,7 +826,8 @@ def check_plan(
         _check_missing_values(f, question, low, mask, prev, missing_detector, g)
 
     # ---------------------------------------------------------------- projection (what to show), independently
-    _check_projection(plan, question, low, mask, index, scan, missing_detector, projection_detector, g)
+    _check_projection(plan, question, low, mask, index, scan, missing_detector, projection_detector, g,
+                      display_evidence)  # fmt: skip
 
     repeated_groups = _repeated_count_groups(question, mask, index, scan, date_anchors)
     _check_structure(plan, low, scan, g, set(repeated_groups))
@@ -949,12 +990,16 @@ def _check_missing_values(f, question: str, low: str, mask, prev: dict, detector
         g.invented.append(f"'{name.replace('_', ' ')} {'not recorded' if cond.missing else 'recorded'}' condition")
 
 
-def _check_projection(plan, question, low, mask, index, scan, missing_detector, detector, g: "Grounding") -> None:
+def _check_projection(
+    plan, question, low, mask, index, scan, missing_detector, detector, g: "Grounding",
+    display_evidence: dict[str, list[str]] | None = None,
+) -> None:
     """Output fields are validated on their own, separately from the conditions:
       • every field must be one the schema can return (blocking: no model output can change the schema);
       • fields that are single-record-only (emergency contacts) are never listed for several residents (blocking);
       • for resident rows: every field the question asks to see is present (omitted → correctable) and no field is
-        shown that the question did not ask for (invented → correctable)."""
+        shown that the question did not ask for (invented → correctable). With a model plan's evidence, a shown field
+        the attribute words do not recognise is judged by its quote instead (_ground_display_fields)."""
     supported = output_fields()
     for attr in plan.output_fields:
         if attr not in supported:
@@ -1005,8 +1050,131 @@ def _check_projection(plan, question, low, mask, index, scan, missing_detector, 
         conditions |= {"care_team"}  # "does resident_1 have a case manager?": a condition on the care team
     for attr in sorted(requested - (shown | conditions)):
         g.missing.append(f"show {attr.replace('_', ' ')}")
-    for attr in sorted(shown - requested - conditions):
-        g.invented.append(f"show {attr.replace('_', ' ')}")
+    unrecognised = sorted(shown - requested - conditions)
+    if display_evidence is None:
+        for attr in unrecognised:
+            g.invented.append(f"show {attr.replace('_', ' ')}")
+        return
+    if unrecognised:
+        _ground_display_fields(plan, unrecognised, (requested & shown) | conditions, mask, index, scan, detector,
+                               display_evidence, g)  # fmt: skip
+
+
+_EVIDENCE_WORD = re.compile(r"[a-z]+(?:'[a-z]+)?")
+
+
+def drop_display_fields(plan: QueryPlan, names) -> QueryPlan:
+    """Remove display fields from `plan` (in place): from `fields` and from legacy `lookup.attributes`."""
+    names = set(names)
+    if plan.fields:
+        plan.fields = [x for x in plan.fields if x not in names] or None
+    if plan.lookup:
+        plan.lookup.attributes = [x for x in plan.lookup.attributes if x not in names]
+    return plan
+
+
+def _ground_display_fields(
+    plan: QueryPlan, fields: list[str], recognised: set[str], mask: MaskResult, index: EntityIndex, scan: DateScan,
+    detector: ProjectionDetector, evidence: dict[str, list[str]], g: "Grounding",
+) -> None:
+    """Judge the model's display fields that the attribute words did not recognise, by the model's own quotes.
+
+    These checks establish that the evidence is CONSISTENT, not that the model understood the meaning:
+      V1/V2  schema field and exact quote — already enforced by the RequestIR compiler;
+      V3     meaningful words: the quote minus resident placeholders, recognised values, dates, numbers and the
+             configured function words (ProjectionDetector.function_words);
+      V4     a meaningful word inside an attribute phrase of ANOTHER field ("care" in "primary care physician")
+             cannot justify this one;
+      V5     two judged fields cannot share or overlap one quote;
+      V6     at least one remaining word is one the schema uses to describe the field (registry.field_anchor_words).
+    Outcome per field:
+      A  proven (V3–V6 hold) → shown;
+      B  not proven, and every meaningful word is accounted for by deterministic sources (attribute phrases of fields
+         that are recognised, proven or conditions) → dropped as a fix: nothing the user asked for is lost;
+      C  not proven, and some meaningful word is unexplained ("diet") → invented (the one retry, then a
+         clarification naming the words). Never shown, never dropped silently.
+    The model's other quotes (action_evidence included) never explain a word: model text cannot excuse a drop."""
+    text = mask.text
+    low = text.lower()
+    blocked = [False] * len(low)
+    for m in re.finditer(r"\b" + ph.TOKEN + r"(?:'s)?\b", low):
+        for i in range(*m.span()):
+            blocked[i] = True
+    values = [span for spans in value_spans(text, index, dates=scan.dates, numbers=scan.numbers).values() for span in spans]
+    phrases = detector.attributed_spans(text, blocked)
+    model_only = {k: mask.entity_originals[k] for k in (mask.model_persons or {}) if k in mask.entity_originals}
+
+    def located(quote: str) -> list[tuple[str, int, int]]:
+        """Every occurrence of a quote in the question (quotes come from the model's text, where some staff names are
+        person_N: those are written back as typed)."""
+        for q in dict.fromkeys([quote.strip().lower(), ph.unmask(quote, model_only).strip().lower()]):
+            spans = [(quote, m.start(), m.start() + len(q)) for m in re.finditer(re.escape(q), low)] if q else []
+            if spans:
+                return spans
+        return []
+
+    def meaningful(s: int, e: int) -> list[tuple[str, int, int]]:
+        out = []
+        for m in _EVIDENCE_WORD.finditer(low, s, e):
+            ws, we = m.span()
+            word = m.group(0)[:-2] if m.group(0).endswith("'s") else m.group(0)
+            if any(blocked[ws:we]) or word in detector.function_words:
+                continue
+            if any(vs < we and ws < ve for vs, ve in values):
+                continue
+            out.append((word, ws, we))
+        return out
+
+    def owners(ws: int, we: int) -> set[str | None]:
+        return {a for a, ps, pe in phrases if ps < we and ws < pe}
+
+    occurrences = {f: [o for q in evidence.get(f, []) for o in located(q)] for f in fields}
+    proven: dict[str, str] = {}
+    for f in fields:
+        anchors = field_anchor_words(f, plan.entity)
+        others = [(s, e) for o in fields if o != f for _, s, e in occurrences[o]]
+        for quote, s, e in occurrences[f]:
+            if any(s < oe and os < e for os, oe in others):  # V5
+                continue
+            if any(
+                anchor_form(w) in anchors and not (owners(ws, we) - {f})  # V6, V4
+                for w, ws, we in meaningful(s, e)
+            ):
+                proven[f] = quote
+                break
+
+    explained = recognised | set(proven) | {None}
+    unrelated: dict[str, str] = {}
+    unclear: dict[str, list[str]] = {}
+    for f in fields:
+        if f in proven:
+            g.display_proof[f] = f"evidence:'{proven[f]}'"
+            continue
+        words = [w for _, s, e in occurrences[f] for w, ws, we in meaningful(s, e) if not owners(ws, we) & explained]
+        if occurrences[f] and not words:
+            unrelated[f] = occurrences[f][0][0]
+        else:
+            unclear[f] = list(dict.fromkeys(words))
+    if unrelated and not set(plan.output_fields) - set(unrelated):
+        # dropping them would leave nothing to show (a lookup would widen to the whole profile): let the model retry
+        unclear.update({f: [] for f in unrelated})
+        unrelated = {}
+    if unrelated:
+        drop_display_fields(plan, unrelated)
+        for f, quote in unrelated.items():
+            g.dropped_display.append(f)
+            g.fixes.append(f"dropped display field {f.replace('_', ' ')} the question does not ask for")
+            g.display_proof[f] = f"dropped:'{quote}'"
+    for f, words in unclear.items():
+        label = f.replace("_", " ")
+        if words:
+            shown_words = ", ".join(f'"{w}"' for w in words)
+            g.invented.append(f"show {label} (no clear evidence in {shown_words})")
+            g.unexplained.extend(words)
+            g.display_proof[f] = "unexplained:" + ",".join(words)
+        else:
+            g.invented.append(f"show {label}")
+            g.display_proof[f] = "unproven"
 
 
 def _repeated_count_groups(

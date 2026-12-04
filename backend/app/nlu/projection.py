@@ -47,16 +47,23 @@ class ProjectionDetector:
             (attr, re.compile(r"(?<![a-z])" + r"\s+".join(map(re.escape, w.split())) + r"(?:e?s)?(?![a-z])"))
             for attr, w in words
         ]
+        # Closed-class words already configured above (and the clause boundaries of `structure`): they carry no field
+        # meaning, so model evidence made only of them justifies no display field. No list of its own.
+        clause = ((direct.get("structure") or {}).get("clause_boundaries")) or []
+        self.function_words = frozenset(
+            {w for verb in self.verbs for w in verb.split()}
+            | self.possessives | self.determiners | self.joiners | self.value_links | self.entity_words
+            | self.condition_cues | {str(w).lower() for w in clause}
+            | {w for attr, phrase in words if attr is None for w in phrase.split()}  # identity words ("name")
+        )
 
     # ------------------------------------------------------------------ public
-    def scan(self, text: str, blocked: list[bool] | None = None, values: dict[str, list[int]] | None = None):
-        """Projection mentions in `text`. `blocked` marks characters that are not attribute words (resident names,
-        "no caregiver" missing-value phrases); `values[attribute]` lists start offsets of recognised values of that
-        attribute (a phrase directly followed by one is a condition, not a projection)."""
+    def attributed_spans(self, text: str, blocked: list[bool] | None = None) -> list[tuple[str | None, int, int]]:
+        """Every attribute phrase in `text` with the field it names, whatever its role (shown or condition), longest
+        phrase first so "primary care physician" is one phrase, not "care". Sorted by position."""
         low = text.lower()
-        tokens = [(m.group(0), m.start(), m.end()) for m in _TOKEN.finditer(low)]
         taken = [False] * len(low)
-        found: list[tuple[str, int, int]] = []
+        found: list[tuple[str | None, int, int]] = []
         for attr, pattern in self.phrases:
             for m in pattern.finditer(low):
                 s, e = m.span()
@@ -66,6 +73,15 @@ class ProjectionDetector:
                 for i in range(s, e):
                     taken[i] = True
         found.sort(key=lambda x: x[1])
+        return found
+
+    def scan(self, text: str, blocked: list[bool] | None = None, values: dict[str, list[int]] | None = None):
+        """Projection mentions in `text`. `blocked` marks characters that are not attribute words (resident names,
+        "no caregiver" missing-value phrases); `values[attribute]` lists start offsets of recognised values of that
+        attribute (a phrase directly followed by one is a condition, not a projection)."""
+        low = text.lower()
+        tokens = [(m.group(0), m.start(), m.end()) for m in _TOKEN.finditer(low)]
+        found = self.attributed_spans(text, blocked)
 
         mentions: list[ProjectionMention] = []
         last_end = -1
@@ -142,15 +158,15 @@ class ProjectionDetector:
         return []
 
 
-def value_starts(question: str, index, today=None, dates=None, numbers=None) -> dict[str, list[int]]:
-    """Start offsets of recognised attribute values in the question, per attribute (for the condition/projection
-    decision). Values come from the live vocabulary and the date/number grammar, never from fixed lists."""
+def value_spans(question: str, index, today=None, dates=None, numbers=None) -> dict[str, list[tuple[int, int]]]:
+    """Character spans of recognised attribute values in the question, per attribute. Values come from the live
+    vocabulary and the date/number grammar, never from fixed lists."""
     low = question.lower()
-    out: dict[str, list[int]] = {}
+    out: dict[str, list[tuple[int, int]]] = {}
 
     def add(attr: str, text: str) -> None:
         for m in re.finditer(r"(?<![a-z0-9])" + re.escape(text.lower()) + r"(?![a-z0-9])", low):
-            out.setdefault(attr, []).append(m.start())
+            out.setdefault(attr, []).append(m.span())
 
     for text in index.mentioned_caregivers(question):
         add("primary_caregiver", text)
@@ -163,10 +179,17 @@ def value_starts(question: str, index, today=None, dates=None, numbers=None) -> 
     for g in ("female", "male", "other"):
         add("gender", g)
     for m in re.finditer(r"(?<![a-z0-9])[a-z]{0,3}-?\d[\w-]*", low):  # room-like tokens: "101", "mc-101"
-        out.setdefault("room_number", []).append(m.start())
+        out.setdefault("room_number", []).append(m.span())
     for n in numbers if numbers is not None else parse_number_ranges(low):
-        out.setdefault("age", []).append(n.start)
+        out.setdefault("age", []).append((n.start, n.end))
     for d in dates if dates is not None else (parse_dates(low, today) if today else []):
         for attr in ("admission_date", "discharge_date", "created_date"):
-            out.setdefault(attr, []).append(d.start)
+            out.setdefault(attr, []).append((d.start, d.end))
     return out
+
+
+def value_starts(question: str, index, today=None, dates=None, numbers=None) -> dict[str, list[int]]:
+    """Start offsets of recognised attribute values in the question, per attribute (for the condition/projection
+    decision)."""
+    spans = value_spans(question, index, today=today, dates=dates, numbers=numbers)
+    return {attr: [s for s, _ in found] for attr, found in spans.items()}

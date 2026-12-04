@@ -7,7 +7,10 @@ import yaml
 
 from app.data.memory_repository import MemoryResidentRepository
 from app.engine.grounding import check_plan, scan_question
+from app.engine.resolver import resolve_plan
 from app.nlu.intent_router import DEFAULT_ROUTES_FILE
+from app.nlu.projection import ProjectionDetector
+from app.nlu.references import ReferenceResolver
 from app.nlu.vocabulary import EntityIndex
 from app.schema.plan import QueryPlan
 
@@ -270,3 +273,193 @@ async def test_resident_name_word_is_not_a_missing_caregiver():
     m2 = idx.mask(q2)
     g2 = check_plan(QueryPlan(action="count"), q2, m2, idx, scan_question(m2.text, TODAY), ANCHORS, None)
     assert not g2.ok and any("Allison" in x for x in g2.missing)
+
+
+# ---------------------------------------------------------------- display fields judged by the model's evidence
+# A model plan's display field that the attribute words do not recognise is judged by the model's own quote (V3–V6):
+# A proven → shown; B unrelated extra → dropped as a fix; C unexplained words → invented (retry, then clarify).
+
+ROUTES = yaml.safe_load(DEFAULT_ROUTES_FILE.read_text())
+DETECTOR = ProjectionDetector(ROUTES)
+
+
+def ground_display(index, question: str, plan: dict, evidence: dict | None):
+    mask = index.mask(question)
+    out = resolve_plan(plan, index, mask, question)
+    assert not out.problem, out.problem
+    return check_plan(
+        out.plan, question, mask, index, scan_question(mask.text, TODAY), ANCHORS,
+        projection_detector=DETECTOR, display_evidence=evidence,
+    )  # fmt: skip
+
+
+def lookup(*attributes: str) -> dict:
+    return {"action": "lookup", "lookup": {"residents": ["resident_1"], "attributes": list(attributes)}}
+
+
+async def test_display_field_proven_by_its_quote(index):
+    """The staging question: the model's quote names care type in the schema's own words ("care")."""
+    q = "Eleanor Vance belongs to which care ?"
+    g = ground_display(index, q, lookup("care_type"), {"care_type": ["belongs to which care"]})
+    assert g.ok and g.plan.output_fields == ["care_type"] and not g.fixes
+    assert g.display_proof == {"care_type": "evidence:'belongs to which care'"}
+
+
+async def test_without_evidence_the_attribute_words_alone_decide(index):
+    """Deterministic and template plans (no evidence): unchanged behaviour."""
+    g = ground_display(index, "Eleanor Vance belongs to which care ?", lookup("care_type"), None)
+    assert not g.ok and g.invented == ["show care type"] and not g.display_proof
+
+
+async def test_multi_field_question_with_one_recognised_and_one_proven_field(index):
+    q = "What is Eleanor Vance's room number and which care is she in?"
+    g = ground_display(index, q, lookup("room_number", "care_type"),
+                       {"room_number": ["room number"], "care_type": ["which care"]})  # fmt: skip
+    assert g.ok and g.plan.output_fields == ["room_number", "care_type"]
+    assert set(g.display_proof) == {"care_type"}  # room number is recognised by the attribute words
+
+
+async def test_multi_field_lookup_sharing_one_quote(index):
+    """V5 counts only judged fields: a recognised field sharing the lookup's single quote does not block."""
+    q = "What is Eleanor Vance's room number and which care is she in?"
+    quote = "room number and which care"
+    g = ground_display(index, q, lookup("room_number", "care_type"), {"room_number": [quote], "care_type": [quote]})
+    assert g.ok and g.plan.output_fields == ["room_number", "care_type"]
+
+
+async def test_a_recognised_field_left_out_is_still_missing(index):
+    q = "Show Eleanor Vance's room number and care type"
+    g = ground_display(index, q, lookup("room_number"), {"room_number": ["room number"]})
+    assert not g.ok and g.missing == ["show care type"]
+
+
+@pytest.mark.parametrize("quote", ["care", "Who is"])
+async def test_unrelated_extra_field_is_dropped(index, quote):
+    """"care" belongs to "primary care physician" (another field's phrase, V4); "Who is" has no meaningful word. Every
+    word is accounted for deterministically, so the extra is dropped without a retry."""
+    q = "Who is Eleanor Vance's primary care physician?"
+    g = ground_display(index, q, lookup("primary_physician", "care_type"),
+                       {"primary_physician": ["primary care physician"], "care_type": [quote]})  # fmt: skip
+    assert g.ok and g.plan.output_fields == ["primary_physician"]
+    assert g.dropped_display == ["care_type"] and g.fixes == ["dropped display field care type the question does not ask for"]
+
+
+async def test_wrong_semantic_mapping_is_not_accepted(index):
+    """diet → care_type: the quote is real but no schema word ties it to care type. Never shown, never dropped
+    silently: a correctable problem naming the word, so the model retries and the user is asked if it fails again."""
+    g = ground_display(index, "What is Eleanor Vance's diet?", lookup("care_type"), {"care_type": ["diet"]})
+    assert not g.ok and g.correctable and not g.dropped_display
+    assert g.invented == ['show care type (no clear evidence in "diet")'] and g.unexplained == ["diet"]
+    assert '"diet"' in g.hint() and "unsupported" in g.hint()
+
+
+async def test_two_fields_cannot_share_one_quote(index):
+    q = "Show Eleanor Vance's room and which care"
+    g = ground_display(index, q, lookup("care_type", "care_team"), {"care_type": ["which care"], "care_team": ["which care"]})
+    assert not g.ok and g.correctable
+    assert {x.split(" (")[0] for x in g.invented} == {"show care type", "show care team"}
+
+
+async def test_action_words_alone_never_justify_a_display_field(index):
+    """(b′): the operation's words ("Show me") are not evidence for a field."""
+    g = ground_display(index, "Show me Eleanor Vance", lookup("care_type"), {"care_type": ["Show me"]})
+    assert not g.ok and g.correctable and not g.dropped_display
+    assert g.display_proof["care_type"].startswith("unexplained:")
+
+
+async def test_dropping_never_widens_a_lookup_to_the_whole_profile(index):
+    """An unrelated extra that is the ONLY field shown is not dropped (an empty lookup = the full profile)."""
+    g = ground_display(index, "Who is Eleanor Vance?", lookup("care_type"), {"care_type": ["Who is"]})
+    assert not g.ok and g.invented == ["show care type"] and not g.dropped_display
+
+
+@pytest.mark.parametrize(
+    ("question", "plan"),
+    [
+        # an invented filter: a quote for a display field never justifies a condition
+        ("How many residents are active?",
+         {"action": "count", "filters": {"status": {"include": ["active"]}, "care_type": {"include": ["memory_care"]}}}),
+        # invented grouping
+        ("How many residents are active?",
+         {"action": "breakdown", "group_by": ["gender"], "filters": {"status": {"include": ["active"]}}}),
+        # an ordering and limit the question does not ask for
+        ("List the active residents",
+         {"action": "list", "filters": {"status": {"include": ["active"]}}, "sort": {"field": "age", "direction": "desc"},
+          "limit": 3}),
+        # an invented aggregate
+        ("How many residents are active?",
+         {"action": "aggregate", "aggregate": {"op": "avg", "field": "age"}, "filters": {"status": {"include": ["active"]}}}),
+    ],
+)  # fmt: skip
+async def test_conditions_grouping_sorting_and_aggregates_stay_strict(index, question, plan):
+    """Display evidence changes nothing outside display fields, even when the quotes name those fields."""
+    evidence = {"care_type": ["active"], "gender": ["residents"], "age": ["active residents"]}
+    without = ground_display(index, question, plan, None)
+    with_evidence = ground_display(index, question, plan, evidence)
+    assert (with_evidence.missing, with_evidence.invented, with_evidence.blocking, with_evidence.fixes) == (
+        without.missing, without.invented, without.blocking, without.fixes)
+    assert with_evidence.plan == without.plan
+    assert not without.ok or without.fixes  # each case is rejected or corrected today
+
+
+# ---------------------------------------------------------------- the previous turn's people (conversation memory)
+# A previous turn's person_N may be looked up again only when R1 the question genuinely refers back (server-side
+# resolver: a pronoun or demonstrative phrase), R2 it names no person of its own, R3 there is a previous turn.
+# The model's uses_previous never decides it.
+
+RESOLVER = ReferenceResolver(ROUTES)
+# what the previous turn remembered: "Eleanor" was both a resident and a staff member's first name
+INHERITED = {"person_1": {"staff": ["Eleanor Okafor"], "residents": ["RES-1001"], "family": []}}
+
+
+def ground_follow_up(index, question: str, plan: dict, has_previous: bool = True, uses_previous: bool = True):
+    previous = {} if has_previous else None  # {}: a previous turn exists (here a lookup, so no earlier conditions)
+    mask = index.mask(question, family=True)
+    mask.inherited_persons = dict(INHERITED)
+    out = resolve_plan(plan, index, mask, question)
+    assert not out.problem, out.problem
+    return check_plan(
+        out.plan, question, mask, index, scan_question(mask.text, TODAY), ANCHORS, previous, uses_previous,
+        reference_resolver=RESOLVER, projection_detector=DETECTOR,
+    )  # fmt: skip
+
+
+def status_of(who: str = "person_1") -> dict:
+    return {"action": "lookup", "lookup": {"residents": [who], "attributes": ["status"]}}
+
+
+@pytest.mark.parametrize("question", ["what is their status ?", "what is her status?", "what is his status?",
+                                      "and what is their status?"])  # fmt: skip
+async def test_a_genuine_back_reference_may_reuse_the_previous_person(index, question):
+    g = ground_follow_up(index, question, status_of())
+    assert g.ok, g.problems()
+    assert g.plan.lookup.residents == ["RES-1001"]
+
+
+async def test_a_genuine_back_reference_works_without_the_models_flag(index):
+    """The server proved the reference: the model's uses_previous (here false) is not needed."""
+    g = ground_follow_up(index, "what is their status ?", status_of(), uses_previous=False)
+    assert g.ok, g.problems()
+
+
+@pytest.mark.parametrize("question", ["what is the current status ?", "and what is the status?", "status please"])
+async def test_the_models_uses_previous_alone_never_reuses_a_previous_person(index, question):
+    """No pronoun or demonstrative points back ("and ..." only continues the conversation): rejected, even though the
+    model says uses_previous."""
+    g = ground_follow_up(index, question, status_of(), uses_previous=True)
+    assert not g.ok and any(x.startswith('resident "') for x in g.invented), g.problems()
+
+
+async def test_without_a_previous_turn_a_previous_person_is_never_reused(index):
+    g = ground_follow_up(index, "what is their status ?", status_of(), has_previous=False)
+    assert not g.ok and any(x.startswith('resident "') for x in g.invented)
+
+
+@pytest.mark.parametrize("question", [
+    "What is Arthur Pendleton's status, and their room?",  # a resident named in this question
+    "what is their status, Sarah Jenkins?",                # a staff member named in this question
+    "what is their status for RES-1002?",                  # a typed resident id
+])  # fmt: skip
+async def test_a_newly_named_person_prevents_reusing_the_previous_one(index, question):
+    g = ground_follow_up(index, question, status_of())
+    assert not g.ok and any(x.startswith('resident "') for x in g.invented), g.problems()

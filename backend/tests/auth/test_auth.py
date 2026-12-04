@@ -5,8 +5,12 @@ RES-1001 (Eleanor Vance) and RES-1004 (Harold Finch) only. Model plans come from
 must be refused before the model has NO fake plan, so any model call fails the test.
 """
 
+import asyncio
+import inspect
+from datetime import date
 
 import pytest
+import yaml
 
 from app.auth.gate import check_question
 from app.auth.guard import AccessDenied, check_plan, required_capabilities, use_principal
@@ -15,7 +19,15 @@ from app.auth.policy import access_policy, norm_module, resolve_ref
 from app.auth.principal import SYSTEM, Principal, readable_modules
 from app.data.memory_repository import MemoryResidentRepository
 from app.domain import scope
-from app.engine.service import QueryService
+from app.engine.grounding import check_plan as ground_plan
+from app.engine.grounding import scan_question
+from app.engine.resolver import resolve_plan
+from app.engine.service import QueryService, _session_cache_key
+from app.nlu.intent_router import DEFAULT_ROUTES_FILE
+from app.nlu.projection import ProjectionDetector
+from app.nlu.references import ReferenceResolver
+from app.nlu.request_ir import request_ir_from_plan
+from app.nlu.vocabulary import EntityIndex
 from app.schema.plan import Filters, QueryPlan
 from tests.conftest import FakeTranslator
 
@@ -410,3 +422,80 @@ def test_lists_by_age_and_dates_need_only_the_residents_list(plan):
 def test_one_residents_details_and_gender_still_need_resident_details(plan):
     with use_principal(LIST_ONLY), pytest.raises(AccessDenied):
         check_plan(QueryPlan.model_validate(plan))
+
+
+# ======================================================================== model evidence never grants a field
+def _evidence_proven_plan(question: str, plan: dict, evidence: dict):
+    """Ground one plan with and without the model's display evidence."""
+    routes = yaml.safe_load(DEFAULT_ROUTES_FILE.read_text())
+    index = EntityIndex(asyncio.run(MemoryResidentRepository().vocabulary()))
+    mask = index.mask(question)
+    resolved = resolve_plan(plan, index, mask, question).plan
+
+    def run(ev):
+        return ground_plan(resolved, question, mask, index, scan_question(mask.text, date(2026, 11, 9)),
+                           routes["direct"]["date_fields"], reference_resolver=ReferenceResolver(routes),
+                           projection_detector=ProjectionDetector(routes), display_evidence=ev)  # fmt: skip
+
+    return run(evidence), run(None)
+
+
+def test_evidence_proven_display_field_still_needs_its_capability():
+    """'team' ties care_team to the question through the schema label, so grounding accepts it — and the plan guard
+    still refuses it to a residents-list user: evidence decides relevance, never permission."""
+    q = "List the memory care residents with their team"
+    plan = {"action": "list", "filters": {"care_type": {"include": ["memory_care"]}}, "fields": ["care_team"]}
+    with_evidence, without = _evidence_proven_plan(q, plan, {"care_team": ["their team"]})
+    assert with_evidence.ok and with_evidence.display_proof == {"care_team": "evidence:'their team'"}
+    assert not without.ok  # accepted only because of the evidence
+    with use_principal(LIST_ONLY), pytest.raises(AccessDenied) as exc:
+        check_plan(with_evidence.plan)
+    assert exc.value.capability == "care_team"
+    with use_principal(NURSE):
+        check_plan(with_evidence.plan)  # the caller with the module is allowed
+
+
+def test_plan_guard_reads_only_the_plan_and_the_principal():
+    """The guard has no way to receive model evidence: its decision depends on the plan, the caller and the static
+    access policy alone."""
+    assert list(inspect.signature(check_plan).parameters) == ["plan", "principal"]
+    assert list(inspect.signature(required_capabilities).parameters) == ["plan", "policy"]
+
+
+# ======================================================================== the previous turn's people: same enforcement
+def _their_status_ir() -> dict:
+    return {"request_ir": {
+        "action": "lookup", "action_status": "supported", "action_evidence": "their status", "entity": "resident",
+        "where": None, "unsupported": [], "unresolved": [], "ambiguous": [], "uses_previous": True,
+        "lookup": {"residents": ["person_1"], "attributes": ["status"], "status": "supported", "evidence": "their status"},
+    }}  # fmt: skip
+
+
+async def _follow_up_as(settings, principal: Principal, remembered: str):
+    """A conversation whose previous turn remembered person_1 = `remembered`, then "what is their status ?" (a genuine
+    back-reference, so grounding accepts the previous person). The remembered person may have left the caller's
+    scope since: execution must still enforce it."""
+    service, fake = await _service(settings, {"what is their status ?": [_their_status_ir()]})
+    with use_principal(principal):
+        key = _session_cache_key("s-follow", service.cache_context)
+    plan = {"action": "lookup", "lookup": {"residents": ["person_1"], "attributes": ["care_type"]}}
+    service.sessions.set(key, {"plan": plan, "request_ir": request_ir_from_plan(plan, "person_1 care type"),
+                               "persons": {"person_1": {"staff": [], "residents": [remembered], "family": []}}})  # fmt: skip
+    return await service.handle("what is their status ?", session_id="s-follow", principal=principal), fake
+
+
+async def test_previous_person_outside_the_staff_members_scope_is_never_returned(settings):
+    r, fake = await _follow_up_as(settings, NURSE, "RES-1002")  # Arthur Pendleton: not assigned to s-nurse
+    assert len(fake.calls) == 1 and r["response"]["count"] == 0
+    assert "Arthur" not in r["response"]["summaryText"] and "No matching resident" in r["response"]["summaryText"]
+
+
+async def test_previous_person_inside_the_staff_members_scope_is_answered(settings):
+    r, _ = await _follow_up_as(settings, NURSE, "RES-1001")  # Eleanor Vance: assigned to s-nurse
+    assert r["response"]["count"] == 1 and "Eleanor Vance" in r["response"]["summaryText"]
+
+
+async def test_previous_person_still_needs_the_resident_details_module(settings):
+    r, _ = await _follow_up_as(settings, LIST_ONLY, "RES-1001")
+    assert r["authorization"]["decision"] == "deny" and r["authorization"]["capability"] == "resident_details"
+    assert "Eleanor" not in r["response"]["summaryText"]

@@ -13,7 +13,7 @@ import re
 import time
 from typing import Any
 
-from app.engine.grounding import DateScan, check_plan
+from app.engine.grounding import DateScan, check_plan, drop_display_fields
 from app.engine.messages import (
     OR_ACROSS_FIELDS_MESSAGE,
     clarify_message,
@@ -24,7 +24,13 @@ from app.engine.steps import PIPELINE_LOGGER, reason_code
 from app.engine.turn import ModelCalls, Turn
 from app.llm.translator import TranslatorUnavailable
 from app.nlu.grammar import skeleton as grammar_skeleton
-from app.nlu.request_ir import IRCompilationError, compile_request_ir, normalize_request_ir, request_ir_from_plan
+from app.nlu.request_ir import (
+    IRCompilationError,
+    compile_request_ir,
+    display_evidence,
+    normalize_request_ir,
+    request_ir_from_plan,
+)
 from app.schema.plan import QueryPlan
 
 log = logging.getLogger(PIPELINE_LOGGER)  # the whole question pipeline logs under one name (steps.py)
@@ -341,9 +347,15 @@ class PlanningStages:
 
     def _validate(self, t: Turn, plan: QueryPlan):
         started = time.perf_counter()
+        # a model plan's display fields are judged by the model's own quotes (grounding._ground_display_fields);
+        # deterministic and template plans keep the attribute-word check alone
+        evidence = display_evidence(t.request_ir) if t.tier == "llm" and t.ir_status == "compiled" else None
         out = self._ground(
             plan, t.question, t.mask, t.scan, t.previous_filters if t.previous else None, t.uses_previous, t.structure,
+            display_evidence=evidence,
         )
+        if out.display_proof and t.model_trace:
+            t.model_trace[-1]["projectionGrounding"] = dict(out.display_proof)
         t.timing["validate_ms"] += round((time.perf_counter() - started) * 1000)
         return out
 
@@ -555,14 +567,17 @@ class PlanningStages:
 
     def _ground(
         self, plan: QueryPlan, question: str, mask, scan: DateScan, previous_filters: dict | None, uses_previous=False,
-        structure=None,
+        structure=None, display_evidence: dict[str, list[str]] | None = None,
     ):
         compiled = plan.model_dump(mode="json", exclude_none=True)
         result = check_plan(
             plan, question, mask, self.index, scan, self.date_anchors, previous_filters, uses_previous,
             missing_detector=self.missing_detector, reference_resolver=self.reference_resolver,
-            projection_detector=self.projection_detector, structure=structure,
+            projection_detector=self.projection_detector, structure=structure, display_evidence=display_evidence,
         )
+        if result.dropped_display:  # the one change grounding may make: unrelated display fields left out (case B)
+            expected = drop_display_fields(plan.model_copy(deep=True), result.dropped_display)
+            compiled = expected.model_dump(mode="json", exclude_none=True)
         if result.plan.model_dump(mode="json", exclude_none=True) != compiled:
             result.blocking.append("backend validation would change the compiled RequestIR plan")
         return result

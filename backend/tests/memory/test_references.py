@@ -132,3 +132,35 @@ def test_rewrite_replaces_from_the_end():
 
     refs = [BackReference(8, 11, frozenset({"resident"}), True), BackReference(21, 24, frozenset({"resident"}), False)]
     assert rewrite("What is her room, is she ok", refs, "Ann Lee") == "What is Ann Lee's room, is Ann Lee ok"
+
+
+# ---------------------------------------------------------------------- "this person": any kind of person
+@pytest.mark.parametrize("phrase", ["this person", "that person", "the same person"])
+async def test_this_person_binds_one_remembered_resident(resolver, index, phrase):
+    b = bind(resolver, index, f"What is the current status of {phrase}?", [turn(ELEANOR)])
+    assert b.message is None and b.question == "What is the current status of Eleanor Vance?"
+    assert b.bound == [ELEANOR.as_dict()]
+
+
+async def test_this_person_binds_one_remembered_staff_member(resolver, index):
+    b = bind(resolver, index, "What is the phone number of this person?", [turn(SARAH)])
+    assert b.message is None and b.bound == [SARAH.as_dict()]
+    assert b.question == "What is the phone number of Nurse Sarah Jenkins, RN?"
+
+
+async def test_this_person_with_several_candidates_is_asked_about(resolver, index):
+    """A resident and a staff member in the newest turn: "person" fits both kinds, so the user is asked."""
+    b = bind(resolver, index, "What is the status of this person?", [turn(ELEANOR, SARAH)])
+    assert b.question is None and b.bound == []
+    assert b.message == "Who do you mean: Eleanor Vance or Nurse Sarah Jenkins, RN?"
+
+
+async def test_this_person_no_longer_visible_is_never_named(resolver, index):
+    b = bind(resolver, index, "What is the status of this person?", [turn(GONE)])
+    assert b.bound == [] and "Nobody" not in b.message
+
+
+def test_a_noun_listed_under_several_kinds_keeps_every_kind(resolver):
+    assert resolver._kind_of["person"] == frozenset({"resident", "staff"})
+    assert resolver._kind_of["resident"] == frozenset({"resident"})
+    assert resolver._kind_of["staff member"] == frozenset({"staff"})

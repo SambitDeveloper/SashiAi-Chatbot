@@ -2,7 +2,7 @@
 
 import copy
 from datetime import date, timedelta
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -422,6 +422,28 @@ def compile_request_ir(
         **validated.model_dump(mode="json", exclude_none=True),
         **({"uses_previous": True} if ir.uses_previous else {}),
     }
+
+
+def display_evidence(ir: Any) -> dict[str, list[str]]:
+    """The model's own quotes for each display field: a projection item's evidence, and `lookup.evidence` for every
+    lookup attribute. `action_evidence` is deliberately never a source: words that justify the operation cannot by
+    themselves justify a display field (grounding checks the quotes against the schema)."""
+    if not isinstance(ir, dict):
+        return {}
+    out: dict[str, list[str]] = {}
+
+    def add(name: Any, quote: Any) -> None:
+        if isinstance(name, str) and isinstance(quote, str) and quote.strip():
+            out.setdefault(canonical_field(name), []).append(quote)
+
+    for item in ir.get("projection") or []:
+        if isinstance(item, dict):
+            add(item.get("field"), item.get("evidence"))
+    lookup = ir.get("lookup")
+    if isinstance(lookup, dict):
+        for name in lookup.get("attributes") or []:
+            add(name, lookup.get("evidence"))
+    return out
 
 
 def request_ir_from_plan(plan: dict, evidence: str) -> dict:

@@ -102,9 +102,9 @@ direct:
     object_followers: [to, for, with, about, at, in, on, from, by, and, or, but, as, than, now, today, tomorrow,
                        yesterday, please, again, too, also, is, was, still, yet]
     demonstratives: ["that", "this", "the same"]   # + a kind noun ("that resident") or a registry collection word
-    kind_nouns:
-      resident: [resident, patient]
-      staff: [staff member, staff, employee, caregiver]
+    kind_nouns:   # a noun under several kinds may mean any of them ("this person" = a resident or a staff member)
+      resident: [resident, patient, person]
+      staff: [staff member, staff, employee, caregiver, person]
   # Projection (what to SHOW) vs condition (what to FILTER BY), decided by the phrase's role in the sentence:
   # an attribute phrase (`lookup_attributes` words) is shown when it follows a display verb or a possessive
   # ("show their room numbers", "with their caregivers"), or continues such a list ("room and caregiver"); the same

@@ -223,3 +223,26 @@ def field_spec(name: str, entity: str | None = None) -> FieldSpec | None:
     """The field as the entity's collection defines it; without an entity, its first definition."""
     specs = [collection_of(entity)] if entity else list(collections().values())
     return next((c.fields[name] for c in specs if name in c.fields), None)
+
+
+def anchor_form(word: str) -> str:
+    """A word compared case-insensitively and without a plural ending ("rooms" = "room", "facilities" = "facility")."""
+    w = word.lower()
+    if len(w) > 4 and w.endswith("ies"):
+        return w[:-3] + "y"
+    if len(w) > 3 and w.endswith("s") and not w.endswith("ss"):
+        return w[:-1]
+    return w
+
+
+@lru_cache
+def field_anchor_words(name: str, entity: str | None = None) -> frozenset[str]:
+    """The words the schema itself uses to describe one field: its name, its labels and its value labels (in
+    anchor_form). Derived from the registry, never a separate vocabulary: a model's display field is tied to the
+    question only through these words (app/engine/grounding.py)."""
+    spec = field_spec(name, entity)
+    if spec is None:
+        return frozenset()
+    texts = [name.replace("_", " "), spec.label or "", spec.show_label or "", spec.group_label or ""]
+    texts += list((spec.values or {}).values())
+    return frozenset(anchor_form(w) for t in texts for w in re.findall(r"[a-z]+", str(t).lower()))
