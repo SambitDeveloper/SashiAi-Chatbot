@@ -143,8 +143,8 @@ class Settings(BaseSettings):
     # Off until the Atlas user and index exist (README "Semantic plan cache"); off = no successful-plan caching at all.
     plan_cache_enabled: bool = False
     plan_cache_mongodb_uri: str | None = None
-    plan_cache_database: str = "sal_staging_vector"
-    plan_cache_collection: str = "residents_ai"
+    plan_cache_database: str = "sal_staging_care_intelligence"
+    plan_cache_collection: str = "plan_cache"
     plan_cache_vector_index: str = "query_plan_embedding_index"
     # EXPERIMENTAL cosine threshold for NOMINATING candidates. Not a safety boundary: BGE-small scores opposite
     # questions ("older than 75" / "younger than 75": 0.984) above true paraphrases (0.915–0.927); safety comes from

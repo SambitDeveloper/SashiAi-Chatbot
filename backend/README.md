@@ -354,7 +354,7 @@ uv run ruff check app tests scripts
 | `CACHE_MAX_ENTRIES` | `5000` | Failure cache: a question whose model plan failed validation is not re-planned in the same context. (`CACHE_TTL_SECONDS` and the exact successful-plan cache were removed 2026-11-18.) |
 | `PLAN_CACHE_ENABLED` | `false` | Semantic plan-template cache (see "Semantic plan cache"). Off = no successful-plan caching at all |
 | `PLAN_CACHE_MONGODB_URI` | – | **Dedicated** credential: `readWrite` on `PLAN_CACHE_DATABASE` only |
-| `PLAN_CACHE_DATABASE` / `PLAN_CACHE_COLLECTION` | `sal_staging_vector` / `residents_ai` | Where templates live (never the resident database; startup fails if equal to `MONGODB_DB`) |
+| `PLAN_CACHE_DATABASE` / `PLAN_CACHE_COLLECTION` | `sal_staging_care_intelligence` / `plan_cache` | Where templates live (never the resident database; startup fails if equal to `MONGODB_DB`) |
 | `PLAN_CACHE_VECTOR_INDEX` | `query_plan_embedding_index` | Atlas Vector Search index name |
 | `PLAN_CACHE_SIMILARITY_THRESHOLD` | `0.88` | **Experimental** cosine threshold for nominating candidates — not a safety boundary |
 | `PLAN_CACHE_TOP_K` / `PLAN_CACHE_MAX_CANDIDATES` | `5` / `50` | `$vectorSearch` `limit` / `numCandidates` |
