@@ -3,6 +3,7 @@
 A mixin of QueryService (engine/service.py)."""
 
 import calendar
+import dataclasses
 import logging
 import re
 import time
@@ -19,7 +20,9 @@ from app.engine.steps import PIPELINE_LOGGER
 from app.engine.turn import Turn
 from app.llm.translator import ModelUsage
 from app.nlu.direct_query import collection_plan
+from app.nlu.request_ir import request_ir_from_plan
 from app.schema.plan import CARE_TYPES, STATUSES, QueryPlan
+from app.schema.registry import collection_evidence, collection_of, collections, sourced, word_stem
 
 log = logging.getLogger(PIPELINE_LOGGER)  # the whole question pipeline logs under one name (steps.py)
 
@@ -117,6 +120,95 @@ class FastAnswers:
             return t.mask
         return index.mask(t.question, family=self.settings.family_name_resolution_enabled)
 
+    async def _detect_collections(self, t: Turn) -> tuple[str, ...]:
+        """Which registry collection this question is about (sets t.collections / t.collection_followup), from its own
+        words (registry.collection_evidence: collection words, field phrases, recorded values) or — for a genuine
+        follow-up — the previous turn's collection. A genuine follow-up: it refers back ("those", "his", "and …"), or
+        it is a fragment of the previous question ("only the completed ones": no operation of its own, no collection
+        named) about that collection. Returns the collections when several fit equally and nothing decides (the user
+        is asked); () otherwise."""
+        mask = self._collection_mask(t)
+        text = mask.model_text or mask.text
+        values: dict[str, dict[str, list[str]]] = {}
+        values_of = getattr(self.repo, "collection_values", None)  # recorded values: "Dentist" is a destination
+        if values_of is not None:
+            for spec in sourced():
+                if any(f.vocabulary for f in spec.fields.values()):
+                    values[spec.name] = await values_of(spec)
+        t.collection_values = values
+        ev = collection_evidence(text, values)
+        names_someone = bool(t.mask.placeholders or t.mask.persons or t.mask.model_persons or t.mask.family)
+        if ev.weak and names_someone:
+            # one label word ("kind", "destination") never moves a question about a named person to a collection:
+            # "what kind of care does Harold Finch get?" stays about Harold Finch
+            ev = dataclasses.replace(ev, names=(), weak=False)
+        entity = (t.previous_plan or {}).get("entity")
+        prev = next((c.name for c in sourced() if entity and c.entity == entity), None)
+        t.previous_collection = prev
+        fragment = not t.structure.operations and not ev.by_noun
+        if ev.names:
+            t.collections = ev.names
+            t.collection_followup = prev is not None and (t.refers_back or (fragment and prev in ev.names))
+        elif ev.ambiguous:
+            if prev in ev.ambiguous and (t.refers_back or fragment):  # the conversation decides between them
+                t.collections, t.collection_followup = (prev,), True
+            else:
+                return ev.ambiguous
+        elif prev is not None:
+            # about residents or staff instead: a person named, the registry's own name for those rows ("residents",
+            # "staff"), or a phrase only their registry uses ("care type")
+            rows = {word_stem(w) for c in collections().values() if not c.source for w in (c.label, c.one or "") if w}
+            stems = {word_stem(w) for w in re.findall(r"[a-z]+", text.lower())}
+            about_someone_else = bool(t.mask.placeholders or t.mask.persons or t.mask.model_persons or t.mask.family
+                                      or stems & rows or ev.resident_only)  # fmt: skip
+            if t.refers_back or (fragment and not about_someone_else):
+                t.collections, t.collection_followup = (prev,), True
+        if t.collections:
+            log.info("collection detected", extra={"query_id": t.query_id, "collections": list(t.collections),
+                                                   "followup": t.collection_followup,
+                                                   "by": "collection word" if ev.by_noun else "field / value" if ev.names
+                                                   else "previous turn"})  # fmt: skip
+        return ()
+
+    def _follow_up_filters(self, t: Turn, spec, plan: dict) -> dict | None:
+        """A follow-up's plan built on the previous turn's (same collection): the previous conditions, then this
+        question's own (its own condition on a field replaces the previous one: "and care plan ones?"). From another
+        collection only the people carry over, by the kind of name the fields hold (registry `names_of`): "does he
+        also have rides?" after his conferences. None when the previous plan cannot be built on safely."""
+        prev = t.previous_plan or {}
+        if not prev.get("entity"):
+            return None
+        mine = dict(plan.get("filters") or {})
+        if prev.get("entity") == spec.entity:
+            return {**(prev.get("filters") or {}), **mine}
+        before = collection_of(prev["entity"])
+        carried: dict = {}
+        for name, cond in (prev.get("filters") or {}).items():
+            kinds = set(before.fields[name].names_of) if name in before.fields else set()
+            targets = [n for n, f in spec.fields.items() if kinds & set(f.names_of)]
+            if kinds and len(targets) == 1 and targets[0] not in mine:
+                carried[targets[0]] = cond
+        return {**carried, **mine}
+
+    def _masked_request(self, t: Turn, plan: QueryPlan, names: dict[str, dict[str, list[str]]]) -> tuple[dict, dict]:
+        """The request a fast-path collection answer leaves for the next turn's model call: the executed plan with
+        every name written back as the question's placeholder (the model never reads a name). The remember step makes
+        the placeholders portable to the next turn (service._portable_request)."""
+        dumped = plan.model_dump(mode="json", exclude_none=True)
+        spec = collection_of(plan.entity)
+        for name, cond in (dumped.get("filters") or {}).items():
+            f = spec.fields.get(name)
+            if not f or not f.names_of or not isinstance(cond, dict):
+                continue
+            for bucket in ("include", "exclude", "all_of"):
+                out = []
+                for value in cond.get(bucket) or []:
+                    key = next((k for k, kinds in names.items() if any(value in (kinds.get(kind) or []) for kind in f.names_of)), None)
+                    out.append(key or value)
+                if out:
+                    cond[bucket] = list(dict.fromkeys(out))
+        return request_ir_from_plan(dumped, t.mask.model_text or t.mask.text), {}
+
     async def _answer_collection(self, t: Turn, spec, mask) -> dict[str, Any] | None:
         """A question about ONE registry collection read straight from the Care App (beds, transport requests ...),
         answered without the model when every word is explained by the registry and the language config
@@ -126,9 +218,18 @@ class FastAnswers:
         index = self.index
         values_of = getattr(self.repo, "collection_values", None)  # recorded values: "hospital" is a destination
         known = await values_of(spec) if values_of is not None else {}
+        names = people_named(mask, index)
         raw = collection_plan(mask.model_text or mask.text, spec, t.today_d,
-                              (self.routes.get("direct") or {}).get("collections") or {}, people_named(mask, index),
-                              known)  # fmt: skip
+                              (self.routes.get("direct") or {}).get("collections") or {}, names, known)  # fmt: skip
+        if raw is not None and t.collection_followup:
+            # a follow-up continues the previous query: its conditions are kept (never silently dropped); when they
+            # cannot be built on, the model decides with the previous request in hand
+            merged = self._follow_up_filters(t, spec, raw)
+            if merged is None:
+                return None
+            raw = {**raw, "filters": merged}
+        elif raw is not None and t.refers_back:
+            return None  # refers back to something the fast path cannot carry over (or to nothing): never answered here
         try:
             plan = QueryPlan.model_validate(raw) if raw is not None else None
         except ValidationError:
@@ -137,13 +238,13 @@ class FastAnswers:
             return None
         t.trace.skip_until("fast_path", "collection question")
         try:
-            data = await execute(plan, self.repo)
+            data = await execute(plan, self.repo)  # the plan guard and row scope of THIS caller, every time
         except AccessDenied as exc:
             return self._access_denied(t, exc)
         response = build_response(plan, data)
-        if t.record is not None:
-            t.record.plan, t.record.data = plan, data
-        t.trace.record("fast_path", "answered", method="collection", collection=spec.name)
+        self._remember(t, plan, data, *self._masked_request(t, plan, names))
+        t.trace.record("fast_path", "answered", method="collection", collection=spec.name,
+                       followup=t.collection_followup or None)  # fmt: skip
         t.trace.finish("answered", tier="direct", model_calls=0)
         self.stats.queries += 1
         self.stats.by_tier["direct"] += 1

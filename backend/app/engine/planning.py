@@ -14,7 +14,7 @@ import time
 from typing import Any
 
 from app.domain.staff import staff_config
-from app.engine.grounding import DateScan, check_plan, drop_display_fields
+from app.engine.grounding import DateScan, apply_deterministic_fixes, canonical_recorded_values, check_plan
 from app.engine.messages import (
     GATE_MESSAGE,
     OR_ACROSS_FIELDS_MESSAGE,
@@ -35,9 +35,18 @@ from app.nlu.request_ir import (
     request_ir_from_plan,
 )
 from app.schema.plan import QueryPlan
-from app.schema.registry import collections_named
+from app.schema.registry import collections, collections_named
 
-log = logging.getLogger(PIPELINE_LOGGER)  # the whole question pipeline logs under one name (steps.py)
+log = logging.getLogger(PIPELINE_LOGGER)
+
+
+def _names_phrase(question: str, value: str) -> bool:
+    """The question names this recorded value as a phrase, in any inflection ("quarterly reviews" names Quarterly Review)."""
+    from app.schema.registry import _stems
+
+    words, phrase = list(_stems(question)), _stems(value)
+    n = len(phrase)
+    return bool(phrase) and any(tuple(words[i : i + n]) == phrase for i in range(len(words) - n + 1))  # the whole question pipeline logs under one name (steps.py)
 
 
 RETRY_MIN_BUDGET_S = 1.0  # a retry with less of the request's model-time budget left than this is not attempted
@@ -156,7 +165,7 @@ class PlanningStages:
                     check = resolve_plan(direct_plan, self.index, mask, question)
                     grounded = None if check.problem else self._ground(
                         check.plan, question, mask, t.scan, t.previous_filters if t.previous else None,
-                        t.uses_previous, t.structure,
+                        t.uses_previous, t.structure, today=t.today_d,
                     )
                 except IRCompilationError as exc:
                     check = None
@@ -223,7 +232,7 @@ class PlanningStages:
                     # the question names a resident the template never looks up ("Is Hogan Jone on Sagar Dodia's care
                     # team?" is not "residents of Hogan Jone"): another question's plan, never this one's
                     return "grounding:resident_unused"
-                checked = self._ground(out.plan, t.question, t.mask, t.scan, None, False, t.structure)
+                checked = self._ground(out.plan, t.question, t.mask, t.scan, None, False, t.structure, today=t.today_d)
                 if not checked.ok:  # counts only: the problem texts can quote names or values
                     return (f"grounding:missing={len(checked.missing)},invented={len(checked.invented)},"
                             f"blocking={len(checked.blocking)}")  # fmt: skip
@@ -298,7 +307,7 @@ class PlanningStages:
         try:
             translation = await self.translator.translate(
                 self._request(t.mask.text, t.today, t.previous_json, t.scan, brief=t.brief, timeout_s=t.budget_left(),
-                              model_question=t.mask.for_model)
+                              model_question=t.mask.for_model, collections=t.collections)
             )
         except TranslatorUnavailable as exc:
             self.stats.llm_errors += 1
@@ -345,21 +354,72 @@ class PlanningStages:
         mask = t.mask
         if t.tier in ("llm", "cache") and mask.model_persons:  # the model wrote person_N for the names it was not shown
             mask = dataclasses.replace(mask, persons={**mask.persons, **mask.model_persons})
+        if t.collection_followup and mask.inherited_persons:
+            # a genuine follow-up of a collection question may name the previous turn's people (its masked request
+            # carries them as person_K); never counted as people THIS question names
+            mask = dataclasses.replace(mask, model_persons={**mask.inherited_persons, **mask.model_persons})
         out = resolve_plan(t.raw, self.index, mask, t.question)
         t.timing["resolve_ms"] += round((time.perf_counter() - started) * 1000)
         return out
 
     def _validate(self, t: Turn, plan: QueryPlan):
         started = time.perf_counter()
+        unknown: list[tuple[str, str]] = []
+        if plan.entity not in (None, "resident", "staff") and t.tier in ("llm", "cache"):
+            # values on fields whose values the data records: written as recorded ("quarterly reviews" → "Quarterly
+            # Review"); a value recorded nowhere would silently match nothing
+            spec_name = next((n for n, c in collections().items() if c.entity == plan.entity), None)
+            plan, unknown = canonical_recorded_values(plan, (t.collection_values or {}).get(spec_name) or {})
         # a model plan's display fields are judged by the model's own quotes (grounding._ground_display_fields);
         # deterministic and template plans keep the attribute-word check alone
         evidence = display_evidence(t.request_ir) if t.tier == "llm" and t.ir_status == "compiled" else None
         out = self._ground(
-            plan, t.question, t.mask, t.scan, t.previous_filters if t.previous else None, t.uses_previous, t.structure,
-            display_evidence=evidence,
+            # a follow-up the SERVER recognised (collection_followup) may keep the previous conditions, like one the
+            # model marked uses_previous
+            plan, t.question, t.mask, t.scan, t.previous_filters if t.previous else None,
+            t.uses_previous or t.collection_followup, t.structure, display_evidence=evidence, today=t.today_d,
         )
         if out.display_proof and t.model_trace:
             t.model_trace[-1]["projectionGrounding"] = dict(out.display_proof)
+        if plan.entity not in (None, "resident", "staff") and t.tier in ("llm", "cache"):
+            # a value the data records and the question names ("care plan", "zoom", "dentist") must be used: dropping
+            # it answers a broader question
+            spec_name = next((n for n, c in collections().items() if c.entity == plan.entity), None)
+            # every value the plan uses, on any field: a recorded value written inside one ("Hospital" in the address
+            # "St Mary Hospital") is part of that value, not a separate condition
+            all_used = [str(v) for f in plan.filters.model_dump().values() if isinstance(f, dict)
+                        for b in ("include", "exclude", "all_of") for v in (f.get(b) or []) if isinstance(v, str)]
+            for name, known in ((t.collection_values or {}).get(spec_name) or {}).items():
+                cond = getattr(plan.filters, name, None)
+                used = {str(v).casefold() for b in ("include", "exclude", "all_of") for v in (getattr(cond, b, None) or [])}
+                if name in (plan.group_by or []):
+                    continue
+                label = (collections()[spec_name].fields[name].label or name).lower()
+                for value in known or []:
+                    inside = any(len(u) > len(str(value)) and _names_phrase(u, str(value)) for u in all_used)
+                    if str(value).casefold() not in used and not inside and _names_phrase(t.mask.for_model, str(value)):
+                        out.missing.append(f'{label} "{value}" (the question names it)')
+        if t.collection_followup and plan.entity and (t.previous_plan or {}).get("entity") == plan.entity:
+            # a follow-up continues the previous question: dropping one of its conditions answers a broader question
+            spec_now = next((c for c in collections().values() if c.entity == plan.entity), None)
+            for name in (t.previous_filters or {}):
+                if getattr(plan.filters, name, None) is None and name not in (plan.group_by or []):
+                    label = (spec_now.fields[name].label or name) if spec_now and name in spec_now.fields else name
+                    out.missing.append(f"the earlier condition on {label.lower()} (this question continues the previous one)")
+        if unknown or t.unknown_values:
+            spec = collections()[spec_name] if unknown else None
+            for name, value in unknown:  # the model retries with the recorded values in hand
+                f = spec.fields[name]
+                known = ", ".join(((t.collection_values or {}).get(spec_name) or {}).get(name) or [])
+                out.invented.append(f'{(f.label or name).lower()} "{value}" (not a recorded {(f.label or name).lower()}; '
+                                    f"recorded: {known}). Keep the question's words as a condition on the field that "
+                                    "holds them")  # fmt: skip
+            # a retry that drops the question's text instead of placing it answers a broader question: never
+            used = json.dumps(plan.filters.model_dump(mode="json", exclude_none=True)).casefold()
+            for text in t.unknown_values:
+                if text.casefold() not in used:
+                    out.blocking.append(f'"{text}" from the question is not used')
+            t.unknown_values = list(dict.fromkeys([*t.unknown_values, *(v for _, v in unknown)]))
         t.timing["validate_ms"] += round((time.perf_counter() - started) * 1000)
         return out
 
@@ -392,7 +452,7 @@ class PlanningStages:
                     t.scan,
                     hint=t.mask.hide_names(hint),
                     brief=t.brief,
-                    model_question=t.mask.for_model,
+                    model_question=t.mask.for_model, collections=t.collections,
                     retry_ir_json=retry_ir,
                     timeout_s=left,
                 )
@@ -482,7 +542,7 @@ class PlanningStages:
         ):
             off_topic = self._off_topic(t)
             t.model_trace.append({"model_message_replaced": True, "action": plan.action, "off_topic": off_topic})
-            if t.mask.unresolved_names:
+            if t.mask.unresolved_names and not t.collections:
                 # the question names someone the caller cannot see: that is why nothing could be answered
                 plan = QueryPlan(action="clarify", message=not_found_message(t.mask.unresolved_names, self._subject(t)))
             elif off_topic:
@@ -564,7 +624,12 @@ class PlanningStages:
         normalized, rewrites = normalize_request_ir(ir) if isinstance(ir, dict) else (ir, [])
         try:
             # evidence is quoted from what the model read (staff names there are person_N)
-            _, plan = compile_request_ir(normalized, t.mask.for_model, self.index.statuses, self.index.care_types)
+            source = t.mask.for_model
+            follow_up = t.previous is not None and (t.refers_back or t.collection_followup or normalized.get("uses_previous"))
+            if follow_up and t.previous_question:
+                # a follow-up's inherited conditions quote the PREVIOUS question's words ("active", "skilled nursing")
+                source = f"{source}\n{t.previous_question}"
+            _, plan = compile_request_ir(normalized, source, self.index.statuses, self.index.care_types)
         except IRCompilationError as exc:
             self._trace_model(t.query_id, t.model_trace, attempt, ir, t.mask, feedback=feedback,
                               error="unexecutable RequestIR")  # fmt: skip
@@ -615,16 +680,17 @@ class PlanningStages:
 
     def _ground(
         self, plan: QueryPlan, question: str, mask, scan: DateScan, previous_filters: dict | None, uses_previous=False,
-        structure=None, display_evidence: dict[str, list[str]] | None = None,
+        structure=None, display_evidence: dict[str, list[str]] | None = None, today=None,
     ):
         compiled = plan.model_dump(mode="json", exclude_none=True)
         result = check_plan(
             plan, question, mask, self.index, scan, self.date_anchors, previous_filters, uses_previous,
             missing_detector=self.missing_detector, reference_resolver=self.reference_resolver,
             projection_detector=self.projection_detector, structure=structure, display_evidence=display_evidence,
+            today=today,
         )
-        if result.dropped_display:  # the one change grounding may make: unrelated display fields left out (case B)
-            expected = drop_display_fields(plan.model_copy(deep=True), result.dropped_display)
+        if result.dropped_display or result.canonical_dates:  # grounding's only deterministic changes (no model call)
+            expected = apply_deterministic_fixes(plan.model_copy(deep=True), result)
             compiled = expected.model_dump(mode="json", exclude_none=True)
         if result.plan.model_dump(mode="json", exclude_none=True) != compiled:
             result.blocking.append("backend validation would change the compiled RequestIR plan")

@@ -173,18 +173,164 @@ def sourced() -> tuple[CollectionSpec, ...]:
 
 
 def collections_named(question: str, previous_plan_json: str | None = None) -> tuple[str, ...]:
-    """The sourced collections a question is about: one of their `words` is in it, or the previous plan was about it."""
-    words = set(re.findall(r"[a-z]+", question.lower()))
+    """The sourced collections a question is about: one of their `words` is in it (any inflection), or the previous
+    plan was about it. (The service's routing uses collection_evidence with recorded values and follow-up rules.)"""
     prev = previous_plan_json or ""
-    named = [c for c in sourced() if words & set(c.words) or f'"entity": "{c.entity}"' in prev
-             or f'"entity":"{c.entity}"' in prev]
+    own = collection_evidence(question).names
+    before = [c.name for c in sourced() if f'"entity": "{c.entity}"' in prev or f'"entity":"{c.entity}"' in prev]
+    return tuple(dict.fromkeys([*own, *before]))
+
+
+def word_stem(word: str) -> str:
+    """A word without its inflection, for matching question words to registry words: "rides"/"riding" → "rid",
+    "driven"/"driver"/"drive" → "driv", "meetings" → "meet", "scheduled"/"schedules" → "schedul"."""
+    w = word.lower().replace("’", "'")
+    w = re.sub(r"'s$", "", w)
+    for suffix, repl in (("ies", "y"), ("ied", "y"), ("ings", ""), ("ing", ""), ("ers", ""), ("er", ""), ("ed", ""),
+                         ("en", ""), ("es", ""), ("s", "")):  # fmt: skip
+        if w.endswith(suffix) and len(w) - len(suffix) >= 3:
+            w = w[: -len(suffix)] + repl
+            break
+    return w[:-1] if len(w) > 3 and w.endswith("e") else w
+
+
+def _stems(text: str) -> tuple[str, ...]:
+    return tuple(word_stem(w) for w in re.findall(r"[a-z]+(?:['’][a-z]+)?", str(text).lower()))
+
+
+def _field_phrases(c: "CollectionSpec", labels_only: bool = False) -> set[tuple[str, ...]]:
+    """The phrases the registry uses for a collection's fields (stemmed): their labels; unless `labels_only`, also
+    number-field words and units, aliases, missing-value words, group words and value labels."""
+    out: set[tuple[str, ...]] = set()
+    for f in c.fields.values():
+        texts = [f.label, f.group_label, f.show_label]
+        if not labels_only:
+            texts += [*f.aliases, *f.missing_words, *f.group_words]
+            texts += [*f.words, *f.units] if f.kind == "number" else []
+            texts += [*(f.values or {}).values(), *((f.values or {}).keys() if f.value_words else ())]
+        out |= {s for t in texts if t for s in (_stems(t.replace("_", " ")),) if s and all(len(w) > 1 for w in s)}
+    return out
+
+
+@lru_cache
+def _resident_vocabulary() -> frozenset[str]:
+    """Stems the residents' and staff registry uses (their words, field labels, aliases, values): such a word is never
+    evidence that a question is about another collection ("status", "room", "phone", "pending")."""
+    stems: set[str] = set()
+    for c in collections().values():
+        if not c.source:
+            stems |= {s for w in c.words for s in _stems(w)} | {s for p in _field_phrases(c) for s in p}
+    return frozenset(stems)
+
+
+@lru_cache
+def _resident_phrases() -> frozenset[tuple[str, ...]]:
+    """The residents' and staff registry's own field phrases, whole ("care type", "discharged", "room"): one of them in
+    a question that names no collection keeps it on the resident path."""
+    return frozenset(p for c in collections().values() if not c.source for p in _field_phrases(c)
+                     if len(" ".join(p)) >= 3)  # fmt: skip
+
+
+@lru_cache
+def _all_collection_phrases() -> frozenset[tuple[str, ...]]:
+    """Every phrase any sourced collection's registry uses (labels, aliases, value labels …)."""
+    return frozenset(p for c in sourced() for p in _field_phrases(c))
+
+
+@lru_cache
+def _collection_evidence() -> dict[str, tuple[frozenset[tuple[str, ...]], frozenset[tuple[str, ...]]]]:
+    """Per sourced collection: (noun phrases = its own words; its field LABELS distinctive from the residents'
+    registry). Aliases, value labels and number-field verbs ("done", "completed", "took") interpret a question already
+    about the collection; they are too common to decide which collection a question is about."""
+    common = _resident_vocabulary()
+    out = {}
+    for c in sourced():
+        nouns = frozenset(_stems(w) for w in c.words)
+        fields = frozenset(p for p in _field_phrases(c, labels_only=True) if not all(w in common for w in p))
+        out[c.name] = (nouns, fields)
+    return out
+
+
+@dataclass(frozen=True)
+class CollectionEvidence:
+    """Which sourced collections a question is about, from its own words (collection_evidence)."""
+
+    names: tuple[str, ...] = ()  # the collections named (by noun) or clearly indicated (unique field/value evidence)
+    by_noun: bool = False  # a collection word itself is in the question ("rides", "care conferences")
+    ambiguous: tuple[str, ...] = ()  # several collections indicated equally strongly and none named: never guessed
+    resident_fields: bool = False  # a phrase of the residents' / staff registry is in the question
+    resident_only: bool = False  # … and one that no collection's registry uses ("care type", not "pending")
+    matched: dict[str, tuple[str, ...]] = field(default_factory=dict)  # collection → the evidence phrases found
+    weak: bool = False  # indicated by one single-word label only ("destination"): never overrides a named person
+
+
+def collection_evidence(question: str, values: dict[str, dict[str, list[str]]] | None = None) -> CollectionEvidence:
+    """The sourced collections a question is about, from the registry only: a collection word (any inflection: "picked
+    up" = pickup, "driven" = driver), or — when no collection is named — its field labels ("appointment", "host") and
+    the values recorded in its `vocabulary` fields (`values`: collection name → field → recorded values, e.g. a ride
+    destination "Dentist", a meeting type "Quarterly Review"). Phrases the residents' and staff registry also uses do
+    not count. A recorded value or a label of several words is strong evidence; when strong evidence points equally
+    at several collections the question is ambiguous (the user is asked); a single label word shared by several
+    collections decides nothing."""
+    tokens = list(_stems(question))
+    joined = {(tokens[i] + tokens[i + 1],) for i in range(len(tokens) - 1)}  # "picked up" → ("pickup",)
+
+    def found(phrase: tuple[str, ...]) -> bool:
+        n = len(phrase)
+        return any(tuple(tokens[i : i + n]) == phrase for i in range(len(tokens) - n + 1)) or (n == 1 and phrase in joined)
+
+    resident_hits = [p for p in _resident_phrases() if found(p)]
+    resident_fields = bool(resident_hits)
+    resident_only = any(p not in _all_collection_phrases() for p in resident_hits)
+    common = _resident_vocabulary()
+    nouned, matched, strong = [], {}, {}
+    for name, (nouns, fields) in _collection_evidence().items():
+        recorded = {s for vals in ((values or {}).get(name) or {}).values() for v in vals if isinstance(v, str)
+                    for s in (_stems(v),) if s and not all(w in common for w in s)}  # fmt: skip
+        # a collection word, in any inflection, or shortened to a prefix of 4+ letters the residents' registry does not
+        # use ("confs" = conferences)
+        short = any(len(t) >= 4 and t not in common and any(len(p) == 1 and len(p[0]) > len(t) and p[0].startswith(t)
+                                                            for p in nouns) for t in tokens)  # fmt: skip
+        if any(found(p) for p in nouns) or short:
+            nouned.append(name)
+        hits = sorted(p for p in fields | recorded if found(p))
+        if hits:
+            matched[name] = tuple(" ".join(p) for p in hits)
+            strong[name] = {" ".join(p) for p in hits if p in recorded or len(p) > 1}
+    order = {c.name: i for i, c in enumerate(sourced())}
+    if nouned:
+        return CollectionEvidence(tuple(sorted(nouned, key=lambda n: _subject_position(n, question))), True, (),
+                                  resident_fields, resident_only, matched)  # fmt: skip
+    if resident_fields:  # a residents' / staff phrase: the question keeps the resident path unless a collection is named
+        return CollectionEvidence((), False, (), True, resident_only, matched)
+
+    def unique(pool: dict[str, set[str] | tuple[str, ...]]) -> list[str]:
+        owners: dict[str, set[str]] = {}
+        for name, hits in pool.items():
+            for h in hits:
+                owners.setdefault(h, set()).add(name)
+        return sorted((n for n, hits in pool.items() if any(owners[h] == {n} for h in hits)), key=lambda n: order[n])
+
+    strong = {n: h for n, h in strong.items() if h}
+    by_strong = unique(strong)
+    if len(by_strong) == 1:
+        return CollectionEvidence((by_strong[0],), False, (), False, False, matched)
+    if len(by_strong) > 1 or len(strong) > 1:  # e.g. a recorded value both collections hold: ask, never guess
+        tied = tuple(sorted(by_strong or strong, key=lambda n: order[n]))
+        return CollectionEvidence((), False, tied, False, False, matched)
+    by_weak = unique(matched)
+    if len(by_weak) == 1:
+        return CollectionEvidence((by_weak[0],), False, (), False, False, matched, weak=True)
+    return CollectionEvidence((), False, (), False, False, matched)
+
+
+def _subject_position(name: str, question: str) -> int:
+    """Where the question first names a collection's rows ("conversations ... a message"): the earlier, the more it is
+    the question's subject."""
+    c = collections()[name]
     tokens = re.findall(r"[a-z]+", question.lower())
-
-    def subject(c: CollectionSpec) -> int:  # where the question first names its rows ("conversations ... a message")
-        nouns = {w for text in (c.label, c.one or "") for w in text.lower().split()}
-        return next((i for i, t in enumerate(tokens) if t in nouns), len(tokens))
-
-    return tuple(c.name for c in sorted(named, key=subject))
+    nouns = {w for text in (c.label, c.one or "") for w in text.lower().split()}
+    return next((i for i, t in enumerate(tokens) if t in nouns), len(tokens))
 
 
 def collection_examples() -> list[str]:

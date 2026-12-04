@@ -313,6 +313,13 @@ def _placeholders_written(plan: dict) -> set[str]:
     lookup = plan.get("lookup")
     if isinstance(lookup, dict):  # a person looked up as a resident or as a staff member is used
         out |= {str(v).lower() for k in ("staff", "residents") for v in lookup.get(k) or [] if ph.is_placeholder(str(v))}
+    entity = plan.get("entity")
+    if entity not in (None, "resident", "staff") and entity in entities():  # a collection's person fields (driver, host…)
+        for name, f in collection_of(entity).fields.items():
+            cond = plan.get("filters", {}).get(name)
+            if f.names_of and isinstance(cond, dict):
+                out |= {str(v).lower() for b in ("include", "exclude", "all_of") for v in cond.get(b, []) or []
+                        if ph.is_placeholder(str(v))}  # fmt: skip
     return out
 
 
@@ -344,12 +351,18 @@ def _named_people(plan: dict, index: EntityIndex, mask: MaskResult) -> ResolveOu
         if not f.names_of or not isinstance(cond, dict):
             continue
         named = named if named is not None else people_named(mask, index)
-        for bucket in ("include", "exclude"):
+        for bucket in ("include", "exclude", "all_of"):
             values: list[str] = []
             for text in cond.get(bucket) or []:
                 key = str(text).lower()
                 if not ph.is_placeholder(key):
-                    values.append(text)
+                    # a name the masking did not catch ("eleanor", "sam"): the one person of the field's kind with those
+                    # name words; several → ask; nobody → kept as written (e.g. a new admission's name)
+                    found = index.people_named_like(str(text), f.names_of) if index is not None else []
+                    if len(found) > 1:
+                        shown = ", ".join(found[:5])
+                        return ResolveOutcome(_clarify(f'Which "{text}" do you mean: {shown}?'), problem="ambiguous:name")
+                    values.append(found[0] if found else text)
                     continue
                 found = [n for k in f.names_of for n in (named.get(key) or {}).get(k) or [] if n]
                 if not found:
@@ -401,6 +414,9 @@ def _resolve_staff(plan: dict, index: EntityIndex, mask: MaskResult, question: s
             for text in f.get(bucket, []) or []:
                 roles = cfg.expand(str(text))
                 designations = index.resolve_designation(str(text)).values
+                recorded = {d.strip().lower() for d in index.staff_designations}
+                if roles and designations and not any(d.strip().lower() in recorded for r in roles for d in cfg.roles.get(r, [])):
+                    roles = []  # no recorded designation has that role ("driver" configured as "Transport Driver" only)
                 if field_name == "staff_role" and roles:
                     values.extend(roles)
                 elif field_name == "staff_designation" and designations:

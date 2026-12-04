@@ -359,6 +359,10 @@ def _set_ok(value: Any, cond, kind: str) -> bool:
             return False
     elif cond.missing is True:
         return False
+    if getattr(cond, "all_of", None):  # every one of these values is among the record's
+        have = {norm(v) for v in values}
+        if not all(norm(v) in have for v in cond.all_of):
+            return False
     if cond.exclude and not missing:
         unwanted = {norm(v) for v in cond.exclude}
         if any(norm(v) in unwanted for v in values):

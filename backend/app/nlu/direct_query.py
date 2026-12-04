@@ -19,9 +19,10 @@ from app.nlu import placeholders as ph
 from app.nlu.grammar import _MAX_INCL, _MAX_STRICT, _MIN_INCL, _MIN_STRICT, parse_dates, parse_number_ranges
 from app.nlu.intent_router import IntentScore
 from app.nlu.missing_values import MissingValueDetector
-from app.nlu.projection import ProjectionDetector, value_starts
+from app.nlu.projection import ProjectionDetector, inflected_phrase, value_starts
 from app.nlu.references import ReferenceResolver
 from app.nlu.vocabulary import EntityIndex, MaskResult
+from app.schema.registry import word_stem
 
 _TOKEN_RE = re.compile(ph.TOKEN + r"|[a-z]+|\d+")
 _WH_QUESTION = re.compile(r"^\s*(?:when|what|which|who|whom|whose|where|how|tell|show|give|list|find)\b")
@@ -69,7 +70,7 @@ class DirectQueryBuilder:
         self.projection = ProjectionDetector(routes_config)
         # Lookup attribute words → the resident attribute to answer (intent_routes.yaml `lookup_attributes`).
         self.lookup_attributes: list[tuple[str, str, re.Pattern]] = [
-            (attr, str(w).lower(), _phrase_re(str(w)))
+            (attr, str(w).lower(), re.compile(r"(?<![a-z])" + inflected_phrase(str(w).lower()) + r"(?![a-z])"))
             for attr, words in (direct.get("lookup_attributes") or {}).items()
             for w in words
         ]
@@ -359,6 +360,10 @@ class DirectQueryBuilder:
         route_words = {w for u in route.get("utterances", []) for w in _TOKEN_RE.findall(u.lower())}
         if meta["action"] == "lookup":  # attribute words ("admission", "room number") are understood for lookups
             route_words |= {w for _, phrase, _ in self.lookup_attributes for w in _TOKEN_RE.findall(phrase)}
+            covered = list(covered)
+            for _, _, pattern in self.lookup_attributes:  # in any inflection of the phrase ("looking after", "move in")
+                for m in pattern.finditer(low):
+                    covered[m.start() : m.end()] = [True] * (m.end() - m.start())
         route_words -= value_words  # a database value word must still be recognised as that value
         uncovered = []
         for m in _TOKEN_RE.finditer(low):
@@ -654,6 +659,20 @@ def collection_plan(masked: str, spec, today: date, lang: dict, names: dict[str,
                         field_words.setdefault(w, name)
                         if w == text.lower():
                             singular.add(w)
+    # what the question asks to SEE: a displayed field named by its schema label ("what time" → Start time, "where …
+    # location" → Location, "who hosts" → Host); number fields are named by their `words` above. A word several
+    # displayed fields share names none of them.
+    show_words: dict[str, set[str]] = {}
+    for name, f in spec.fields.items():
+        if not f.show or f.kind == "number":
+            continue
+        for text in {t for t in (f.label, f.show_label) if t}:
+            words_of = text.lower().split()
+            if len(words_of) > 1:
+                phrases.setdefault(tuple(words_of), ("show", name, None))
+            for w in words_of:
+                if w not in rows and w not in spec.words:
+                    show_words.setdefault(word_stem(w), set()).add(name)
     for name, values in (known or {}).items():  # values recorded in the data ("Hospital" for ride_destination)
         for value in values:
             key = tuple(re.findall(ph.TOKEN + r"|[a-z]+|\d+", value.lower()))
@@ -675,6 +694,8 @@ def collection_plan(masked: str, spec, today: date, lang: dict, names: dict[str,
     named_numbers = [n for n, f in spec.fields.items() if f.kind == "number"
                      and any(re.search(rf"(?<![a-z]){re.escape(w)}(?![a-z])", spoken) for w in (*f.words, *f.units))]  # fmt: skip
     negate = group_next = False
+    projected: list[str] = []
+    minutes_fields = [n for n, f in spec.fields.items() if f.kind == "number" and f.unit == "minutes"]
     i = 0
     while i < len(tokens):
         hit = next(((n, phrases[tuple(tokens[i : i + n])]) for n in (3, 2, 1) if tuple(tokens[i : i + n]) in phrases), None)
@@ -695,6 +716,8 @@ def collection_plan(masked: str, spec, today: date, lang: dict, names: dict[str,
                 key = "exclude" if negate else "include"
                 cond = filters.setdefault(name, {})
                 cond[key] = list(dict.fromkeys([*cond.get(key, []), *extra]))
+            elif kind == "show":  # a displayed field named in several words ("start time"): shown
+                projected.append(name)
             elif kind == "missing":
                 filters[name] = {"missing": True}
                 for other, values in (extra or {}).items():
@@ -734,6 +757,10 @@ def collection_plan(masked: str, spec, today: date, lang: dict, names: dict[str,
         elif w in field_words and w not in singular and spec.fields[field_words[w]].group:
             # a plural field word as the subject: "which drivers ..."
             group_by.append(field_words[w])
+        elif w == "long" and i and tokens[i - 1] == "how" and len(minutes_fields) == 1:
+            projected.append(minutes_fields[0])  # "how long is the meeting": the collection's one duration field
+        elif len(show_words.get(word_stem(w), ())) == 1 and not (group_next or negate):
+            projected.append(next(iter(show_words[word_stem(w)])))  # "what time", "hosting": the field to show
         elif w in aggregate_words and len(named_numbers) == 1:  # "average price", "total distance"
             aggregate = {"op": aggregate_words[w], "field": named_numbers[0]}
         elif w in cfg["group_words"]:
@@ -765,8 +792,11 @@ def collection_plan(masked: str, spec, today: date, lang: dict, names: dict[str,
         return plan
     if group_by:
         plan.update(action="breakdown", group_by=list(dict.fromkeys(group_by))[:2])
-    elif set(tokens) & cfg["list_words"] and not set(tokens) & cfg["count_words"]:
+    elif (set(tokens) & cfg["list_words"] or projected) and not set(tokens) & cfg["count_words"] - (
+            {"how"} if projected else set()):  # "how long is …" asks to see a value, not how many
         plan["action"] = "list"
         if date_field and spec.fields[date_field].sort:
             plan["sort"] = {"field": date_field, "direction": "asc"}
+        if projected:  # the fields the question asks to see, in the order named
+            plan["fields"] = list(dict.fromkeys(projected))
     return plan

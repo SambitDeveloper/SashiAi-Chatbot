@@ -401,9 +401,16 @@ class QueryService(PlanningStages, ModelInput, FastAnswers, ResultShaping):
                 question, record.bound = binding.question, list(binding.bound)
         t = self._prepare(question, session_id, query_id, trace, record)  # 02 mask · 03 structure · 04 memory
         _ACTIVE_TURN.set(t)
-        if collections_named(question):  # beds, rides, care conferences ... (the collection registry)
+        ambiguous = await self._detect_collections(t)  # beds, rides, care conferences ... (the collection registry)
+        if ambiguous:  # several collections fit equally and nothing in the conversation decides: ask, never guess
+            labels = [collections()[n].label for n in ambiguous]
+            return self._reference_unresolved(
+                query_id, question, trace, f"Do you mean {', '.join(labels[:-1])} or {labels[-1]}?",
+                [{"label": label[:1].upper() + label[1:], "query": f"{question.rstrip(' ?.')} ({label})"} for label in labels],
+                reason="ambiguous_collection")  # fmt: skip
+        if t.collections:
             mask = self._collection_mask(t)  # people's names hidden: "Sam Driver" names no ride
-            for name in collections_named(mask.model_text or mask.text):  # the one that explains every word answers
+            for name in t.collections:  # the one that explains every word answers
                 answered = await self._answer_collection(t, collections()[name], mask)
                 if answered is not None:
                     return answered  # else the normal path: the model gets the collection's registry section
@@ -420,7 +427,9 @@ class QueryService(PlanningStages, ModelInput, FastAnswers, ResultShaping):
 
     async def _handle_authorized(self, t: "Turn") -> dict[str, Any]:
         m = t.mask
-        if m.unresolved_names and not (m.placeholders or m.persons or m.model_persons or m.family):
+        # a question about a registry collection may name places ("rides going to St Mary Hospital"): never read as an
+        # unknown person there — the collection's own values and the model decide
+        if m.unresolved_names and not t.collections and not (m.placeholders or m.persons or m.model_persons or m.family):
             # the question names someone the caller cannot see, and nobody else: say so (no model call, no data read)
             # instead of letting any later stage answer about a namesake
             return self._reference_unresolved(t.query_id, t.question, t.trace,
@@ -488,7 +497,8 @@ class QueryService(PlanningStages, ModelInput, FastAnswers, ResultShaping):
             question=question, session_id=session_id, query_id=query_id, trace=trace, started=started,
             budget_s=self.settings.llm_request_budget_seconds or self.settings.llm_timeout_seconds,
             today=today, today_d=today_d, mask=mask, scan=scan, structure=structure, session_key=session_key,
-            previous=previous, previous_filters=previous_filters, previous_json=previous_json,
+            previous=previous, previous_filters=previous_filters, previous_json=previous_json, previous_plan=previous_plan,
+            previous_question=(previous_entry or {}).get("question"),
             failure_key=_cache_key(today, mask.text, previous_json, f"{self.cache_context}|{_bindings(mask)}"),
             refers_back=self.reference_resolver.resolve(mask.text, previous is not None).refers_to_previous,
             template_view=QuestionView(
@@ -497,11 +507,63 @@ class QueryService(PlanningStages, ModelInput, FastAnswers, ResultShaping):
             template_compat=self._template_compat() if self.semantic_cache is not None else None, record=record,
         )  # fmt: skip
 
+    def _remember(self, t: Turn, plan: QueryPlan, data, request_ir: dict | None = None,
+                  persons: dict | None = None) -> bool:  # fmt: skip
+        """What a follow-up of the NEXT turn builds on ("how many of them …"), saved by EVERY path that answered with
+        data (model, fast path, collection fast path): the executed plan, the masked request the next model call reads
+        (names only as placeholders) and the people behind those placeholders. Kept per session and caller policy
+        (session key / conversation memory), never trusted for authorization: the next plan is checked again under
+        the caller of that turn. Only data answers replace it."""
+        if not plan.is_data_query:
+            if t.record is not None:
+                t.record.plan, t.record.data = plan, data
+            return False
+        portable, carried, question = self._portable_request(t, request_ir if request_ir is not None else t.request_ir)
+        followup = {
+            "plan": plan.model_dump(mode="json", exclude_none=True),
+            # what the next model call reads as the previous plan: names only as placeholders that stay valid there
+            "request_ir": t.mask.hide_names_in(portable),
+            # the question it answered (masked the same way): a follow-up may quote its words as evidence
+            "question": question,
+            "persons": {**t.mask.inherited_persons, **t.mask.persons, **t.mask.model_persons, **(persons or {}), **carried},
+        }
+        if t.session_key:
+            self.sessions.set(t.session_key, followup)
+        if t.record is not None:  # the stored conversation keeps it with this turn (app/memory)
+            t.record.plan, t.record.data, t.record.followup = plan, data, followup
+        return bool(t.session_id or t.record is not None)
+
+    @staticmethod
+    def _portable_request(t: Turn, request_ir) -> tuple[Any, dict, str]:
+        """A request that stays meaningful in the NEXT turn: resident_N / family_N are numbered per question (the next
+        question's own resident_1 is someone else), so each becomes person_K — numbered after every person_N already
+        known — everywhere in the request, its quotes included, and the people behind it are carried as person_K's
+        candidates (resolved again, and authorised again, in the turn that uses them)."""
+        question = t.mask.for_model
+        if not isinstance(request_ir, dict):
+            return request_ir, {}, question
+        text = json.dumps(request_ir)
+        found = list(dict.fromkeys(re.findall(r"\b(?:resident|family)_\d+\b", text + " " + question)))
+        if not found:
+            return request_ir, {}, question
+        taken = [int(k.split("_")[1]) for k in (*t.mask.persons, *t.mask.model_persons, *t.mask.inherited_persons)
+                 if re.fullmatch(r"person_\d+", k)]  # fmt: skip
+        number, carried = max(taken, default=0), {}
+        for key in found:
+            number += 1
+            new = f"person_{number}"
+            carried[new] = {"residents": list(t.mask.placeholders.get(key) or []), "staff": [],
+                            "family": list((getattr(t.mask, "family", {}) or {}).get(key) or [])}
+            text = re.sub(rf"\b{re.escape(key)}\b", new, text)
+            question = re.sub(rf"\b{re.escape(key)}\b", new, question)
+        return json.loads(text), carried, question
+
     async def _screen(self, t: Turn) -> dict[str, Any] | None:
         """Topic check and policy check, before any planning. A finished result when the question stops here."""
         trace = t.trace
-        # Questions that mention a specific resident are about residents by definition, so they skip the topic check.
-        if self.gate and not t.mask.placeholders and not _RESIDENT_ID.search(t.question):
+        # Questions that mention a specific resident are about residents by definition, so they skip the topic check;
+        # so do questions the collection registry recognises (a ride, a meeting type, a destination ...).
+        if self.gate and not t.mask.placeholders and not _RESIDENT_ID.search(t.question) and not t.collections:
             trace.start("topic_check")
             verdict = await asyncio.to_thread(self.gate.check, t.question)
             t.topic = verdict  # kept: if the model later declines, it tells a care question from an off-topic one
@@ -581,18 +643,7 @@ class QueryService(PlanningStages, ModelInput, FastAnswers, ResultShaping):
                 source="fast_path" if t.tier == "direct" else "local_model",
             )  # fmt: skip
             template_recorded = template_skip is None
-        # what a follow-up of the NEXT turn builds on ("how many of them …"): only data answers replace it
-        followup = {
-            "plan": plan.model_dump(mode="json", exclude_none=True),
-            # what the next model call reads as the previous plan: staff names as this turn's person_N
-            "request_ir": t.mask.hide_names_in(t.request_ir),
-            "persons": {**t.mask.inherited_persons, **t.mask.persons, **t.mask.model_persons},
-        } if plan.is_data_query else None  # fmt: skip
-        saved = bool((t.session_id or t.record is not None) and followup)
-        if followup and t.session_key:
-            self.sessions.set(t.session_key, followup)
-        if t.record is not None:  # the stored conversation keeps it with this turn (app/memory)
-            t.record.plan, t.record.data, t.record.followup = plan, data, followup
+        saved = self._remember(t, plan, data)
         trace.record("remember", "ok", template_recorded=template_recorded,
                      template_skip=template_skip.split(":")[0] if template_skip else None,
                      template_used=t.template_id, conversation_saved=saved)  # fmt: skip

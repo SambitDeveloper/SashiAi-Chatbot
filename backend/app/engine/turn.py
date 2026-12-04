@@ -111,6 +111,15 @@ class Turn:
     model_trace: list = field(default_factory=list)  # each model RequestIR and its deterministic compiled plan
     intent: Any = None
     topic: Any = None  # the topic gate's verdict (GateResult: resident vs off-topic similarity) when the gate ran
+    # the previous turn's executed plan (conversation memory), and the registry collection this question is about
+    # (service._detect_collections): its own words, or the previous turn's collection for a genuine follow-up
+    previous_plan: dict | None = None
+    previous_question: str | None = None  # the previous turn's question, masked as its stored request
+    collections: tuple = ()
+    collection_followup: bool = False  # this question continues the previous turn's query (its filters are inherited)
+    previous_collection: str | None = None
+    collection_values: dict = field(default_factory=dict)  # collection → field → values recorded in the data
+    unknown_values: list = field(default_factory=list)  # question text a model plan used as a value recorded nowhere
     retried: bool = False
     retry_info: dict = field(default_factory=dict)
     # the last RequestIR compile failure: {code, details, capability, quotes, retryable}; drives the retry feedback and

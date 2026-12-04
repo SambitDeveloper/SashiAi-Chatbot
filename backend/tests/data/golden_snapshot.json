@@ -30887,7 +30887,7 @@
      }
     ],
     "returnedCount": 2,
-    "summaryText": "2 of 2 residents. (Only your assigned residents are included.)",
+    "summaryText": "2 of 2 residents. Eleanor Vance, Harold Finch. (Only your assigned residents are included.)",
     "totalMatched": 2
    },
    "tier": "direct"
@@ -30978,7 +30978,7 @@
      }
     ],
     "returnedCount": 2,
-    "summaryText": "2 of 2 residents matching Care Type: Memory Care. (Only your assigned residents are included.)",
+    "summaryText": "2 of 2 residents matching Care Type: Memory Care. Eleanor Vance, Harold Finch. (Only your assigned residents are included.)",
     "totalMatched": 2
    },
    "tier": "direct"
@@ -31626,7 +31626,7 @@
      }
     ],
     "returnedCount": 2,
-    "summaryText": "2 of 2 residents. (Only your assigned residents are included.)",
+    "summaryText": "2 of 2 residents. Eleanor Vance, Harold Finch. (Only your assigned residents are included.)",
     "totalMatched": 2
    },
    "tier": "direct"
@@ -31717,7 +31717,7 @@
      }
     ],
     "returnedCount": 2,
-    "summaryText": "2 of 2 residents matching Care Type: Memory Care. (Only your assigned residents are included.)",
+    "summaryText": "2 of 2 residents matching Care Type: Memory Care. Eleanor Vance, Harold Finch. (Only your assigned residents are included.)",
     "totalMatched": 2
    },
    "tier": "direct"
@@ -32265,6 +32265,11 @@
       "label": "Appointment"
      },
      {
+      "attribute": "ride_time",
+      "key": "ride_time",
+      "label": "Appointment time"
+     },
+     {
       "attribute": "ride_pickup",
       "key": "ride_pickup",
       "label": "Pickup"
@@ -32336,6 +32341,7 @@
       "ride_room": "101",
       "ride_round_trip": "One way",
       "ride_status": "Completed",
+      "ride_time": "2026-11-25 14:00",
       "ride_travel_time": "Not recorded"
      },
      {
@@ -32353,6 +32359,7 @@
       "ride_room": "101",
       "ride_round_trip": "Round trip",
       "ride_status": "Pending",
+      "ride_time": "2026-11-27 10:00",
       "ride_travel_time": "Not recorded"
      }
     ],

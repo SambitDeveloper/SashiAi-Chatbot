@@ -13,6 +13,7 @@ from app.schema.plan import (
     QueryPlan,
     canonical_field,
 )
+from app.schema.registry import collections as collections_registry
 from app.schema.registry import entities, field_spec, registry_fields
 
 Action = Literal["count", "list", "breakdown", "aggregate", "lookup", "clarify", "unsupported", "help"]
@@ -147,7 +148,7 @@ class IRField(_Strict):
 
 class IRAggregate(_Strict):
     op: Literal["avg", "min", "max", "sum"]
-    field: str = "age"
+    field: str | None = None  # None: the entity's only number field (residents: age); required when it has several
     status: NodeStatus
     evidence: str = Field(min_length=1, max_length=300)
 
@@ -253,6 +254,7 @@ def _validation_details(exc: ValidationError, limit: int = 6) -> list[str]:
 _SET_FIELDS = set(SET_FIELDS)
 _DATE_FIELDS = set(DATE_FIELDS)
 _NUMBER_FIELDS = set(registry_fields(kinds=("number",)))
+_MANY_FIELDS = {n for c in collections_registry().values() if c.source for n, f in c.fields.items() if f.many}
 _GROUP_FIELDS = set(GROUP_FIELDS)
 _ATTRIBUTES = set(ATTRIBUTES)
 _SORT_FIELDS = set(SORT_FIELDS)
@@ -330,7 +332,50 @@ def normalize_request_ir(raw: dict) -> tuple[dict, list[str]]:
         if key in out and out[key] is None:
             out[key] = []
             applied.append(f"{key}: null → []")
+    sort = out.get("sort")
+    if isinstance(sort, dict) and "direction" not in sort and str(sort.get("order", "")).lower() in ("asc", "desc"):
+        sort["direction"] = str(sort.pop("order")).lower()
+        applied.append("sort.order → sort.direction")
+    if _collection_lookup_as_list(out):
+        applied.append("collection lookup → list showing the asked fields")
     return out, applied
+
+
+def _collection_lookup_as_list(ir: dict) -> bool:
+    """A lookup about a registry collection's records ("where is resident_1's conference?") is the list of that
+    resident's records showing the asked fields: the resident becomes a condition on the collection's field that holds
+    residents' names (registry `names_of`), the attributes its projection. Only when exactly one such field exists
+    and the lookup names residents only; anything else is left for the validator."""
+    lookup, entity = ir.get("lookup"), ir.get("entity")
+    if ir.get("action") != "lookup" or not isinstance(lookup, dict) or entity in (None, "resident", "staff"):
+        return False
+    if entity not in entities() or lookup.get("staff"):
+        return False
+    spec = next(c for c in collections_registry().values() if c.entity == entity)
+    holders = [n for n, f in spec.fields.items() if "resident" in f.names_of]
+    residents = list(lookup.get("residents") or [])
+    if residents and len(holders) != 1:
+        return False
+    status, evidence = lookup.get("status", "supported"), lookup.get("evidence") or ir.get("action_evidence") or ""
+    where = ir.get("where")
+    if residents and not _mentions_field(where, holders[0]):  # without residents ("who drives it?"): the conditions as given
+        condition = {"kind": "predicate", "status": status, "evidence": evidence, "field": holders[0],
+                     "operator": "eq" if len(residents) == 1 else "in", "value": residents[0] if len(residents) == 1 else residents}
+        ir["where"] = condition if not where else {"kind": "and", "status": status, "evidence": evidence,
+                                                   "children": [where, condition]}  # fmt: skip
+    shown = [p.get("field") for p in ir.get("projection") or [] if isinstance(p, dict)]
+    ir["projection"] = [*(ir.get("projection") or []),
+                        *({"field": a, "status": status, "evidence": evidence} for a in lookup.get("attributes") or [] if a not in shown)]
+    ir["action"] = "list"
+    ir.pop("lookup")
+    return True
+
+
+def _mentions_field(node, field_name: str) -> bool:
+    if not isinstance(node, dict):
+        return False
+    return node.get("field") == field_name or any(_mentions_field(c, field_name) for c in node.get("children") or []) or (
+        _mentions_field(node.get("child"), field_name))
 
 
 def compile_request_ir(
@@ -380,6 +425,13 @@ def compile_request_ir(
     aggregate = None
     if ir.aggregate:
         allowed = registry_fields(ir.entity, kinds=("number",))  # age for residents; price, distance ... for rides
+        if ir.aggregate.field is None and len(allowed) == 1:
+            ir.aggregate.field = allowed[0]
+        if ir.aggregate.field is None:
+            raise IRCompilationError(
+                "aggregate field missing", code="field",
+                details=[f"aggregate.field is required for {ir.entity}; allowed: {', '.join(allowed) or 'none'}"],
+            )  # fmt: skip
         if ir.aggregate.field not in allowed:
             raise IRCompilationError(
                 "unsupported aggregate field", code="field",
@@ -569,8 +621,7 @@ def request_ir_from_plan(plan: dict, evidence: str) -> dict:
         ],
         "aggregate": (
             {
-                **plan["aggregate"],
-                "field": plan["aggregate"].get("field", "age"),
+                **plan["aggregate"],  # no field: the compiler takes the entity's only number field (residents: age)
                 "status": "supported",
                 "evidence": evidence,
             }
@@ -766,6 +817,8 @@ def _compile_field_terms(field: str, terms: list[IRNode]) -> dict | None:
             capability="nested AND/OR combinations on one field",
         )  # fmt: skip
 
+    if field in _NUMBER_FIELDS or field in _DATE_FIELDS:  # "exactly 30 minutes", "on 2026-12-04": that one value
+        terms = [_count_eq_as_between(term) for term in terms]
     operators = [term.operator for term in terms]
     _check_operators(field, operators)
     if field in _SET_FIELDS:
@@ -773,7 +826,7 @@ def _compile_field_terms(field: str, terms: list[IRNode]) -> dict | None:
             raise IRCompilationError("numeric comparison on a set field")
         if any(op == "missing" for op in operators) and (len(terms) > 1 or text_or):
             raise IRCompilationError("missingness combined with another predicate cannot be represented losslessly")
-        out = _compile_set_and(terms)
+        out = _compile_set_and(terms, many=field in _MANY_FIELDS)
         for op, needles in text_or.items():
             if op in out:
                 raise IRCompilationError(
@@ -880,7 +933,7 @@ def _negated_predicate(node: IRNode) -> IRNode:
     )
 
 
-def _compile_set_and(terms: list[IRNode]) -> dict:
+def _compile_set_and(terms: list[IRNode], many: bool = False) -> dict:
     includes: list[set[str]] = []
     excludes: set[str] = set()
     missing: bool | None = None
@@ -910,6 +963,11 @@ def _compile_set_and(terms: list[IRNode]) -> dict:
             missing = False
         else:
             raise IRCompilationError("unsupported set-field comparison")
+    all_of: list[str] = []
+    if many and len(includes) > 1 and all(len(group) == 1 for group in includes):
+        # a field holding SEVERAL values per record (a conference's residents): "A and B" = both are among them
+        all_of = sorted({v for group in includes for v in group} - excludes)
+        includes = []
     include = set.intersection(*includes) if includes else None
     if include is not None:
         include -= excludes
@@ -927,6 +985,8 @@ def _compile_set_and(terms: list[IRNode]) -> dict:
     if text and missing is False:
         missing = None  # a text match implies a recorded value
     out: dict = {}
+    if all_of:
+        out["all_of"] = all_of
     if include is not None:
         out["include"] = sorted(include)
     if excludes:

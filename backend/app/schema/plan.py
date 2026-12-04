@@ -101,6 +101,9 @@ class SetFilter[T](_Strict):
 
     include: list[T] | None = Field(default=None, max_length=20)
     exclude: list[T] | None = Field(default=None, max_length=20)
+    # every one of these values (a field holding SEVERAL values per record: a conference's residents). Registry
+    # collections only (their rows are matched by repository.row_matches); refused on residents / staff plans.
+    all_of: list[T] | None = Field(default=None, min_length=2, max_length=10)
     missing: bool | None = None  # True: no value recorded · False: a value is recorded
     starts_with: list[str] | None = Field(default=None, min_length=1, max_length=10)
     contains: list[str] | None = Field(default=None, min_length=1, max_length=10)
@@ -110,8 +113,8 @@ class SetFilter[T](_Strict):
         self.starts_with = _text_needles(self.starts_with, "starts_with")
         self.contains = _text_needles(self.contains, "contains")
         has_text = bool(self.starts_with or self.contains)
-        if not self.include and not self.exclude and self.missing is None and not has_text:
-            raise ValueError("filter needs include, exclude, missing, starts_with or contains")
+        if not self.include and not self.exclude and not self.all_of and self.missing is None and not has_text:
+            raise ValueError("filter needs include, exclude, all_of, missing, starts_with or contains")
         if self.missing is True and self.exclude:
             raise ValueError("missing=true cannot be combined with exclude (a missing value never equals an excluded one)")
         if self.missing is False and self.include:
@@ -373,6 +376,8 @@ class QueryPlan(_Strict):
             related = next(x for x in collections().values() if x.name == c.conditions_from)
             own |= {n for n, s in related.fields.items() if s.kind in FILTER_KINDS and s.via != entity}
         used = [n for n in type(f).model_fields if getattr(f, n) is not None]
+        if not c.source and any(getattr(getattr(f, n), "all_of", None) for n in used):
+            raise ValueError("all_of applies to registry collections only")
         wrong = [n for n in used if n not in own]
         wrong += [a for a in shown if a not in registry_fields(entity, show=True)]
         wrong += [g for g in groups if g not in registry_fields(entity, group=True)]

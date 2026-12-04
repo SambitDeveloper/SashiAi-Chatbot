@@ -327,3 +327,21 @@ def test_each_request_uses_its_own_users_token_facility_and_caches():
     assert {(h["Authorization"], h["x-facility-id"]) for h in seen} == {("Bearer admin-token", "fac-1"),
                                                                        ("Bearer staff-token", "fac-2")}  # fmt: skip
     assert len(seen) == 2  # the repeated admin call came from that user's own cache entry
+
+
+def test_staff_rows_compute_age_on_the_facilitys_day_not_the_servers():
+    """A resident turning 80 today in the facility is 80 there, whatever day it is on the server (UTC+14 and UTC-11
+    are always on different calendar days)."""
+    from datetime import date
+
+    from app.data.snf_mcp_repository import _age
+    from app.domain.caller import CallerContext, facility_today, use_caller
+
+    ahead, behind = CallerContext(timezone="Pacific/Kiritimati"), CallerContext(timezone="Pacific/Pago_Pago")
+    with use_caller(ahead):
+        today = facility_today()
+    born = date(today.year - 80, today.month, 28 if (today.month, today.day) == (2, 29) else today.day).isoformat()
+    with use_caller(ahead):
+        assert _age({"birth_date": born}) == 80
+    with use_caller(behind):  # a day earlier there: the birthday has not come yet
+        assert _age({"birth_date": born}) == 79

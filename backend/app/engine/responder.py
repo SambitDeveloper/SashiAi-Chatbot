@@ -51,6 +51,7 @@ def _plural(n: int, word: str = "resident") -> str:
 
 
 NOT_RECORDED = "not recorded"
+ASKED_FIELDS_IN_SUMMARY = 3  # up to this many records: the asked fields are said in the answer text too
 
 
 def _readable(r: Resident) -> Resident:
@@ -454,6 +455,8 @@ def build_response(plan: QueryPlan, data: ExecutionData) -> dict[str, Any]:
         )
     else:
         summary = f"{data.matched} of {data.total} residents{scope or ' in the census'}."
+        if 0 < returned <= ASKED_FIELDS_IN_SUMMARY:  # a short answer names who matched, not just how many
+            summary += " " + ", ".join(_name(r) for r in data.rows) + "."
     return {
         "headline": "No matching residents" if data.matched == 0 else _plural(data.matched),
         "summaryText": summary,
@@ -646,9 +649,17 @@ def _collection_response(plan: QueryPlan, data: ExecutionData, filter_text: str)
     sample = [{"firstName": r.get(spec.title) or "Not recorded", "lastName": "", "residentId": "",
                **{n: _shown(n, r.get(n)) for n in shown}} for r in rows]  # fmt: skip
     more = f" Showing {len(rows)} of {data.matched}." if has_more else ""
+    # the fields the question asked to see, said in the answer itself when only a few records match ("Start time:
+    # 10:00"), not only in the rows
+    asked = ""
+    if plan.output_fields and rows and len(rows) <= ASKED_FIELDS_IN_SUMMARY:
+        asked = " " + " ".join(
+            f"{_shown(spec.title, r.get(spec.title)) if spec.title else 'Record'}: "
+            + "; ".join(f"{ATTRIBUTE_LABELS.get(n, n)} {_shown(n, r.get(n))}" for n in plan.output_fields) + "."
+            for r in rows)  # fmt: skip
     return {
         "headline": noun(data.matched),
-        "summaryText": f"{which}{as_of}.{more}{covers}",
+        "summaryText": f"{which}{as_of}.{asked}{more}{covers}",
         "count": data.matched,
         "totalMatched": data.matched,
         "returnedCount": len(rows),

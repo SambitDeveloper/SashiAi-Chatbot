@@ -591,6 +591,9 @@ collections:
         show_label: Status
       ride_date: {kind: date, from: appointmentStartTime, local_time: true, group: true, sort: true, show: true,
                   label: Appointment, group_label: Day, show_label: Appointment}
+      # the appointment's local date AND time (ride_date keeps the day only, for day conditions)
+      ride_time: {kind: show, from: appointmentStartTime, local_time: true, show: true, label: Appointment time,
+                  show_label: Appointment time}
       ride_pickup: {kind: show, from: pickupTime, local_time: true, show: true, show_label: Pickup}
       ride_destination: {kind: text, from: destinationType, group: true, show: true, label: Destination,
                          group_label: Destination, show_label: Destination, vocabulary: true}

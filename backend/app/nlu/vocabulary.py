@@ -902,6 +902,24 @@ class EntityIndex:
             w in known or any(fuzz.ratio(w, k) >= SINGLE_NAME_THRESHOLD for k in known) for w in words
         )
 
+    def people_named_like(self, text: str, kinds) -> list[str]:
+        """The people of these kinds ("resident", "staff", "family") whose name has every word of `text` (as written,
+        any case): "eleanor" → Eleanor Vance, "sam" → Sam Driver. An exact full name wins. Names only from this index
+        (the caller's own view)."""
+        words = [t for t in _name_parts(text) if t not in _TITLE_WORDS]
+        if not words:
+            return []
+        pool: list[tuple[str, list[str]]] = []
+        if "resident" in kinds:
+            pool += [(r.display, [*r.first, *r.last]) for r in self._residents]
+        if "staff" in kinds:
+            pool += [(c.value, c.tokens) for c in self._staff or self._caregivers]
+        if "family" in kinds:
+            pool += [(m.name, m.tokens) for m in self._family]
+        exact = [name for name, toks in pool if toks == words]
+        hits = exact or [name for name, toks in pool if all(w in toks for w in words)]
+        return list(dict.fromkeys(hits))
+
     def staff_name_tokens(self) -> set[str]:
         """Every word of a staff or caregiver name (titles excluded): "Dr. Raman" is a title + a name, not a role."""
         return {t for c in [*self._staff, *self._caregivers] for t in c.tokens}

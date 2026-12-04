@@ -60,14 +60,17 @@ class ModelInput:
     def _request(
         self, masked: str, today: str, previous_json: str | None, scan: DateScan, hint: str | None = None,
         brief: str | None = None, retry_ir_json: str | None = None, timeout_s: float | None = None,
-        model_question: str | None = None,
+        model_question: str | None = None, collections: tuple | None = None,
     ) -> TranslationRequest:
         """`masked`: the masked question the date/number scan ran on (its positions); `model_question`: what the model
         reads (the same, with recognised staff names as person_N as well). None → `masked`."""
         context = self.schema_context(self._relevant_wings(masked, previous_json))
         # only the relation sections this question can need (each costs hundreds of prompt tokens on every call)
         context.family_rules, context.staff_rules = self._relations_needed(model_question or masked, previous_json, brief)
-        context.collections = collections_named(model_question or masked, previous_json)
+        # the collection(s) the service detected for this question (its words, recorded values, or the previous turn's
+        # collection for a genuine follow-up; none: not a collection question); callers without detection: the
+        # registry's collection words and the previous plan
+        context.collections = tuple(collections) if collections is not None else collections_named(model_question or masked, previous_json)
         hints = scan.hints() + [
             f"'{masked[n.start : n.end]}' = age {' '.join(f'{k} {v}' for k, v in n.bounds.items())}" for n in scan.numbers
         ]

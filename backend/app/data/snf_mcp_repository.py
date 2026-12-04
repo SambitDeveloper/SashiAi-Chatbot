@@ -41,6 +41,7 @@ from app.data.repository import (
     collection_row,
 )
 from app.data.resident_view import ViewRepository
+from app.domain.caller import facility_today
 from app.domain.staff import staff_config
 from app.schema.plan import Filters
 
@@ -83,7 +84,7 @@ def _populated(rows: list[dict], field: str, which) -> bool:
 def _age(r: dict) -> int | None:
     age, born = r.get("age"), r.get("birth_date")
     if not isinstance(age, int) and isinstance(born, str) and len(born) >= 10 and born[4] == "-":
-        today = dt.date.today()
+        today = facility_today()  # the facility's date, not the server's
         age = today.year - int(born[:4]) - (today.strftime("%m-%d") < born[5:10])
     return age if isinstance(age, int) and 0 <= age <= 120 else None
 

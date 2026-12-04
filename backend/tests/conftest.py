@@ -37,6 +37,7 @@ class FakeTranslator:
                 "hint": request.hint,
                 "dates": request.date_hints,
                 "retry_ir_json": request.retry_ir_json,
+                "collections": tuple(request.context.collections),
             }
         )
         if self.fail:

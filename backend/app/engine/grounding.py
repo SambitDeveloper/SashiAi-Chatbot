@@ -21,6 +21,7 @@ from rapidfuzz import fuzz
 
 from app.data.repository import FIELD_MAP
 from app.domain import text_match
+from app.domain.caller import facility_today
 from app.domain.relations import (
     FAMILY_ATTRIBUTES,
     FAMILY_PLAN_FIELDS,
@@ -301,6 +302,8 @@ class Grounding:
     # also listed in `fixes`), and how each judged field was decided (for the trace).
     unexplained: list[str] = field(default_factory=list)
     dropped_display: list[str] = field(default_factory=list)
+    # collection date conditions set to the question's own date phrase as resolved for the facility (deterministic fix)
+    canonical_dates: dict[str, dict[str, str | None]] = field(default_factory=dict)
     display_proof: dict[str, str] = field(default_factory=dict)
 
     @property
@@ -545,6 +548,7 @@ def check_plan(
     projection_detector: ProjectionDetector | None = None,
     structure: QuestionStructure | None = None,
     display_evidence: dict[str, list[str]] | None = None,
+    today: date_type | None = None,
 ) -> Grounding:
     """previous_filters: the conversation's previous plan filters (None when there is none);
     uses_previous: the planner says the question refines that plan;
@@ -556,7 +560,12 @@ def check_plan(
     if plan.entity == "staff":
         return check_staff_plan(plan, question, mask, index, previous_filters, uses_previous)
     if plan.entity not in (None, "resident"):
-        return check_collection_plan(plan, question, structure, previous_filters, uses_previous)
+        g = check_collection_plan(plan, question, structure, previous_filters, uses_previous, today)
+        if reference_resolver is not None and previous_filters is None:  # "those" with no earlier question: ask
+            found = reference_resolver.resolve(mask.text, False)
+            if found.refers_to_previous:
+                g.blocking.append(f"what '{found.trigger}' refers to (there is no earlier question in this conversation)")
+        return g
     low = question.lower()
     # ---------------------------------------------------------------- structure: does the plan answer THIS question?
     if structure is not None:
@@ -880,12 +889,42 @@ def _negation_scopes(low: str, start: int) -> bool:
     return bool(_NEGATION.search(low[clause_start:start]))
 
 
+# English number words (a closed class): "half an hour" = 0.5 of the unit, "an hour" = 1, "two miles" = 2
+_NUMBER_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+                 "ten": 10, "eleven": 11, "twelve": 12, "fifteen": 15, "twenty": 20, "thirty": 30, "forty": 40,
+                 "forty-five": 45, "fifty": 50, "sixty": 60, "ninety": 90, "hundred": 100, "dozen": 12}
+
+
+def _spoken_numbers(low: str) -> list[float]:
+    out = [float(_NUMBER_WORDS[w]) for w in re.findall(r"[a-z]+(?:-[a-z]+)?", low) if w in _NUMBER_WORDS]
+    out += [0.5 for _ in re.finditer(r"\bhalf\s+(?:an?\s+)?[a-z]+", low)]
+    out += [0.25 for _ in re.finditer(r"\bquarter\s+(?:of\s+)?an?\s+[a-z]+", low)]
+    out += [1.0 for _ in re.finditer(r"(?<!half )(?<!quarter )(?<!quarter of )\b(?:an|a)\s+(?:hour|mile|minute|kilometer|kilometre|dollar)s?\b", low)]
+    return out
+
+
+def _implied_values(spec, field_name: str, low: str) -> list[str]:
+    """The values of one field that the question's registry words imply: aliases ("open" = Pending, Approved, …) and
+    missing-value words ("unassigned" = no driver among Pending and Approved rides)."""
+    f = spec.fields[field_name]
+    out: list[str] = []
+    for word, values in f.aliases.items():
+        if re.search(rf"\b{re.escape(word.lower())}\b", low):
+            out += values
+    for other in spec.fields.values():
+        for word, implied in other.missing_words.items():
+            if field_name in implied and re.search(rf"\b{re.escape(word.lower())}\b", low):
+                out += list(implied[field_name])
+    return list(dict.fromkeys(out))
+
+
 def check_collection_plan(plan: QueryPlan, question: str, structure, previous_filters: dict | None,
-                          uses_previous: bool) -> Grounding:
+                          uses_previous: bool, today: date_type | None = None) -> Grounding:
     """A plan about a registry collection read straight from the Care App (beds, transport requests ...), checked
     against the question with the collection's OWN fields (the registry), never the residents' rules: the operation
     asked for, text matches only with a "starts with / contains" cue, every fixed value / number / date it uses said
     in the question (a number may be written in another unit the field converts), every date the question says used."""
+    plan = plan.model_copy(deep=True)  # deterministic fixes below never touch the caller's plan
     g = Grounding(plan)
     spec = collection_of(plan.entity)
     low = question.lower().replace("’", "'")
@@ -898,18 +937,28 @@ def check_collection_plan(plan: QueryPlan, question: str, structure, previous_fi
         elif plan.action == "list" and ops == {"count"}:
             g.missing.append(f"operation: count the {spec.label} (the question asks how many)")
     _check_text_matches(plan.filters, question, prev, g)
-    numbers = [float(n) for n in re.findall(r"\d+(?:\.\d+)?", low)]
-    dates = parse_dates(low, date_type.today(), ahead=bool(spec.source.get("future_dates")), calendar=True)
+    numbers = [float(n) for n in re.findall(r"\d+(?:\.\d+)?", low)] + _spoken_numbers(low)
+    # dates resolved for the question's own "today" (the facility's day the turn started; the facility clock otherwise)
+    dates = parse_dates(low, today or facility_today(), ahead=bool(spec.source.get("future_dates")), calendar=True)
     for name, f in spec.fields.items():
         cond = getattr(plan.filters, name, None)
         if cond is None or name in prev:
             continue
-        if f.kind == "value":  # each value (or its label / an alias) is in the question
+        if f.kind == "value":  # each value (or its label / an alias / a missing-value word implying it) is in the question
+            implied = _implied_values(spec, name, low)
             for v in {*(cond.include or []), *(cond.exclude or [])}:
                 said = {v.lower().replace("_", " "), (f.values or {}).get(v, "").lower()}
                 said |= {w for w, vals in f.aliases.items() if v in vals}
-                if not any(s and re.search(rf"\b{re.escape(s)}", low) for s in said):
+                if v not in implied and not any(s and re.search(rf"\b{re.escape(s)}", low) for s in said):
                     g.invented.append(f"{(f.label or name).lower()} {v}")
+            # a registry word that MEANS several values ("open" = Pending, Approved, Arrived, Started) means all of
+            # them, unless the question also names a value of this field itself
+            named = [v for v in (f.values or {}) if re.search(rf"\b{re.escape(str((f.values or {}).get(v, v)).lower())}\b", low)
+                     or re.search(rf"\b{re.escape(v.lower().replace('_', ' '))}\b", low)]  # fmt: skip
+            short = sorted(set(implied) - set(cond.include or [])) if cond.include and not named else []
+            if short:
+                g.missing.append(f"{(f.label or name).lower()} {', '.join(short)} (the question's words mean "
+                                 f"{', '.join(implied)})")  # fmt: skip
         elif f.kind == "number" and cond.has_range:  # each bound is a number of the question (or converted from one)
             factors = {1.0, *f.units.values()}
             for bound in (cond.min, cond.max, getattr(cond, "above", None), getattr(cond, "below", None)):
@@ -917,6 +966,16 @@ def check_collection_plan(plan: QueryPlan, question: str, structure, previous_fi
                     g.invented.append(f"{(f.label or name).lower()} {bound:g}")
         elif f.kind == "date" and cond.has_range and not dates and not words & {"date", "day", "days", "when"}:
             g.invented.append(f"{(f.label or name).lower()} dates")
+        elif f.kind == "date" and cond.has_range and len(dates) == 1:
+            # the bounds are the question's date phrase as resolved for the FACILITY's today ("today" at 22:30 local is
+            # not tomorrow in UTC): other bounds are replaced by it — deterministically, from the user's own words
+            want = dates[0].range
+            got = (cond.start.isoformat() if cond.start else None, cond.end.isoformat() if cond.end else None)
+            if got != (want.get("start"), want.get("end")):
+                cond.start = date_type.fromisoformat(want["start"]) if want.get("start") else None
+                cond.end = date_type.fromisoformat(want["end"]) if want.get("end") else None
+                g.canonical_dates[name] = {"start": want.get("start"), "end": want.get("end")}
+                g.fixes.append(f"{(f.label or name).lower()} set from '{question[dates[0].start : dates[0].end]}'")
     date_field = spec.source.get("date_field")
     if dates and date_field and getattr(plan.filters, date_field, None) is None and date_field not in (plan.group_by or []):
         g.missing.append(f'the date "{question[dates[0].start:dates[0].end]}"')
@@ -1061,6 +1120,54 @@ def _check_projection(
 
 
 _EVIDENCE_WORD = re.compile(r"[a-z]+(?:'[a-z]+)?")
+
+
+def apply_deterministic_fixes(plan: QueryPlan, g: "Grounding") -> QueryPlan:
+    """The changes grounding may make to a compiled plan without asking the model again (in place): unrelated display
+    fields left out, collection dates set to the question's own phrase."""
+    drop_display_fields(plan, g.dropped_display)
+    for name, rng in g.canonical_dates.items():
+        cond = getattr(plan.filters, name, None)
+        if cond is not None:
+            cond.start = date_type.fromisoformat(rng["start"]) if rng.get("start") else None
+            cond.end = date_type.fromisoformat(rng["end"]) if rng.get("end") else None
+    return plan
+
+
+def canonical_recorded_values(plan: QueryPlan, recorded: dict[str, list[str]]) -> tuple[QueryPlan, list[tuple[str, str]]]:
+    """A collection plan's values on `vocabulary` fields written as the data records them: the same value in another
+    case or inflection becomes the recorded one ("quarterly reviews" → "Quarterly Review"). Returns the plan (a copy)
+    and every (field, value) that is recorded nowhere BUT overlaps a recorded value of the collection ("Zoom call" vs
+    the format "Zoom", "St Mary Hospital" vs the destination "Hospital"): answering with it would silently match
+    nothing, though the data holds those words elsewhere. A value unrelated to anything recorded ("airport") is a
+    truthful zero and passes."""
+    from app.schema.registry import _stems
+
+    plan = plan.model_copy(deep=True)
+    spec = collection_of(plan.entity)
+    unknown: list[tuple[str, str]] = []
+    every = [set(_stems(str(k))) for vals in recorded.values() for k in vals or [] if _stems(str(k))]
+
+    def related(value: str) -> bool:
+        words = set(_stems(value))
+        return bool(words) and any(r <= words or words <= r for r in every)
+
+    for name, f in spec.fields.items():
+        cond, known = getattr(plan.filters, name, None), recorded.get(name) or []
+        if not f.vocabulary or cond is None or not known:
+            continue
+        by_form = {str(k).casefold(): k for k in known} | {_stems(str(k)): k for k in known}
+        for bucket in ("include", "exclude", "all_of"):
+            values = getattr(cond, bucket, None) or []
+            fixed = []
+            for v in values:
+                hit = by_form.get(str(v).casefold()) or by_form.get(_stems(str(v)))
+                if hit is None and related(str(v)):
+                    unknown.append((name, str(v)))
+                fixed.append(hit or v)
+            if values:
+                setattr(cond, bucket, list(dict.fromkeys(fixed)))
+    return plan, unknown
 
 
 def drop_display_fields(plan: QueryPlan, names) -> QueryPlan:

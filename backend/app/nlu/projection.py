@@ -20,6 +20,25 @@ from app.nlu.grammar import parse_dates, parse_number_ranges
 _TOKEN = re.compile(r"[a-z]+(?:'[a-z]+)?|\d+|[,&=:]")
 
 
+def _inflected(words: list[str]) -> list[str]:
+    """Regex parts for a configured phrase. The leading word of a multi-word phrase is a verb in phrasal forms
+    ("look after", "moved in", "cares for"), so it matches any of its inflections (looks / looking / looked,
+    move / moves / moving); words under four letters and single-word phrases stay exact."""
+    parts = [re.escape(w) for w in words]
+    head = words[0]
+    if len(words) > 1 and head.isalpha() and len(head) >= 4:
+        stem = re.sub(r"(?:ing|ed|es|s)$", "", head)
+        stem = stem[:-1] if stem.endswith("e") else stem
+        forms = ["e", "es", "ed", "ing", "d"] + (["", "s"] if len(stem) >= 4 else [])
+        parts[0] = re.escape(stem) + "(?:" + "|".join(f for f in forms if f) + ")" + ("?" if "" in forms else "")
+    return parts
+
+
+def inflected_phrase(phrase: str) -> str:
+    """Regex for one configured attribute phrase, its leading verb in any inflection ("moved in" ~ "move in")."""
+    return r"\s+".join(_inflected(phrase.split()))
+
+
 @dataclass
 class ProjectionMention:
     attribute: str | None  # None: an identity word ("name", "names") — always shown, but it continues a list
@@ -44,7 +63,7 @@ class ProjectionDetector:
         words += [(None, " ".join(str(w).lower().split())) for w in cfg.get("identity_words") or []]
         words.sort(key=lambda aw: len(aw[1]), reverse=True)  # longest phrase first ("room number" before "room")
         self.phrases = [
-            (attr, re.compile(r"(?<![a-z])" + r"\s+".join(map(re.escape, w.split())) + r"(?:e?s)?(?![a-z])"))
+            (attr, re.compile(r"(?<![a-z])" + r"\s+".join(_inflected(w.split())) + r"(?:e?s)?(?![a-z])"))
             for attr, w in words
         ]
         # Closed-class words already configured above (and the clause boundaries of `structure`): they carry no field

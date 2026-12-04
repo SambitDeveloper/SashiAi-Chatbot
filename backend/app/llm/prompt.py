@@ -323,7 +323,7 @@ def _examples(ctx: SchemaContext, today: str) -> list[tuple[str, dict, dict[str,
                 req("Average age per care type."),
                 {
                     "action": "aggregate",
-                    "aggregate": {"op": "avg", "field": "age"},
+                    "aggregate": {"op": "avg"},  # residents have one number field (age): the compiler infers it
                     "group_by": ["care_type"],
                 },
                 {"action": "Average age", "aggregate": "Average age", "care_type": "per care type"},

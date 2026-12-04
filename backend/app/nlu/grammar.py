@@ -112,6 +112,9 @@ def _iso(d: date) -> str:
 
 
 # ----------------------------------------------------------------------------- date parsing
+_DAY_AND_MONTH_NAMES = "|".join([*(d.lower() for d in calendar.day_name), *(m.lower() for m in calendar.month_name[1:])])
+
+
 def parse_dates(text: str, today: date, ahead: bool = False, calendar: bool = False) -> list[DateMatch]:
     """Every date expression in `text`, resolved against `today`. Non-overlapping, left to right.
 
@@ -198,8 +201,18 @@ def parse_dates(text: str, today: date, ahead: bool = False, calendar: bool = Fa
         for m in re.finditer(r"\bnext\s+month\b", low):
             nxt = _shift_months(today.replace(day=1), 1)
             add(m.start(), m.end(), _whole_month(nxt.year, nxt.month))
-        for m in re.finditer(r"\b(?:upcoming|from now on|from today on|in the future|future)\b", low):
+        for m in re.finditer(r"\b(?:upcoming|from now on|from today on|in the future|future|coming up)\b", low):
             add(m.start(), m.end(), {"start": _iso(today)})
+        # "the next ride", "next scheduled conference": the soonest from today on ("next week/month" matched above)
+        # a named day or month after "next" ("next tuesday", "next march") is a date of its own, not "from today on"
+        for m in re.finditer(rf"\bnext\b(?!\s+(?:week|month|year|\d|{_DAY_AND_MONTH_NAMES}))", low):
+            add(m.start(), m.end(), {"start": _iso(today)})
+        # a part of today: the day itself (records carry a day, not an hour)
+        for m in re.finditer(r"\b(?:this\s+(?:morning|afternoon|evening)|tonight|right now)\b", low):
+            add(m.start(), m.end(), {"start": _iso(today), "end": _iso(today)})
+        # "recently" / "lately" without a number: the trailing week, as "past week" below
+        for m in re.finditer(r"\b(?:recently|lately)\b", low):
+            add(m.start(), m.end(), {"start": _iso(date.fromordinal(today.toordinal() - _UNIT_DAYS["week"])), "end": _iso(today)})
 
     # this month / this year  (current whole period)
     for m in re.finditer(r"\b(?:this|current)\s+(month|year)\b", low):

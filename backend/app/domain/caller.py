@@ -11,6 +11,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 
 @dataclass(frozen=True)
@@ -49,3 +51,9 @@ def use_caller(caller: CallerContext) -> Iterator[None]:
 
 def current_caller() -> CallerContext:
     return _CALLER.get() or CallerContext()
+
+
+def facility_today() -> date:
+    """Today in the facility's time zone (the caller's): the one "today" every date phrase, date check and age uses —
+    never the server's clock, which can be a day off near midnight."""
+    return datetime.now(ZoneInfo(current_caller().timezone)).date()
