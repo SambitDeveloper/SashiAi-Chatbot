@@ -17,7 +17,7 @@ from app.engine.describe import (
 )
 from app.engine.executor import ExecutionData
 from app.schema.plan import STAFF_FIELD_MAP, QueryPlan
-from app.schema.registry import collection_of, output_fields, registry_fields
+from app.schema.registry import collection_of, field_spec, output_fields, registry_fields
 
 HELP_OPTIONS = [
     {"label": "How many residents are active?", "query": "How many residents are active?"},
@@ -171,6 +171,16 @@ def spotlight(r: Resident, attribute: str) -> dict[str, Any]:
             return fact("Age", f"{r['age']} years" if r["age"] != NOT_RECORDED else NOT_RECORDED)
         case "gender":
             return fact("Gender", r.get("gender") or NOT_RECORDED)
+    # every other shown field: its schema label and recorded value (value labels for coded fields), so a field added
+    # to the registry is answered without code of its own
+    spec, view = field_spec(attribute, "resident"), output_fields().get(attribute)
+    if spec is not None and spec.show and view:
+        value = r.get(view)
+        if value in (None, "", [], {}):
+            value = NOT_RECORDED
+        elif spec.values and str(value) in spec.values:
+            value = spec.values[str(value)]
+        return fact(spec.show_label or spec.label or attribute.replace("_", " ").title(), value)
     return {"attribute": "fullProfile", "label": "Overview", "value": name}
 
 

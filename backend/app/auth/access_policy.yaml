@@ -50,7 +50,7 @@ capabilities:
   resident_details:
     label: resident details
     modules: [Residents, resident-details]
-    fields: [gender, emergency_contact]
+    fields: [gender, emergency_contact, date_of_birth]
     # any question about ONE resident (a lookup), whatever it asks: the app's details page, not its list page
     # (decision 2026-11-24). residents-list alone = counts, lists and groupings only.
     # Decision 2026-11-26: age and the admission, created and discharge dates are LIST fields (residents-list), so
@@ -124,7 +124,8 @@ gate:
     unless_words: [resident, residents, patient, patients]
     unless_names_resident: true
   - any_of: [resident_details]
-    words: ["@routes:direct.lookup_attributes.gender", "@routes:direct.lookup_attributes.emergency_contact"]
+    words: ["@routes:direct.lookup_attributes.gender", "@routes:direct.lookup_attributes.emergency_contact",
+            "@routes:direct.lookup_attributes.date_of_birth"]
   - any_of: [care_team]
     words: ["@routes:direct.lookup_attributes.care_team", "@routes:direct.lookup_attributes.primary_physician"]
   - any_of: [staff_permissions]

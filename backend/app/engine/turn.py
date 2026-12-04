@@ -110,6 +110,7 @@ class Turn:
     brief: str | None = None  # the analysis brief the local model gets (nlu/brief.py)
     model_trace: list = field(default_factory=list)  # each model RequestIR and its deterministic compiled plan
     intent: Any = None
+    topic: Any = None  # the topic gate's verdict (GateResult: resident vs off-topic similarity) when the gate ran
     retried: bool = False
     retry_info: dict = field(default_factory=dict)
     # the last RequestIR compile failure: {code, details, capability, quotes, retryable}; drives the retry feedback and

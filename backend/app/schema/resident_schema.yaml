@@ -116,6 +116,16 @@ fields:
       - {$eq: [{$type: "$dischargeDate"}, "date"]}
       - {$dateToString: {format: "%Y-%m-%d", date: "$dischargeDate"}}
       - null
+  # date of birth as recorded (YYYY-MM-DD): a stored date, or text starting with one; anything else is not recorded
+  dateOfBirth:
+    $switch:
+      branches:
+        - case: {$eq: [{$type: "$birthDate"}, "date"]}
+          then: {$dateToString: {format: "%Y-%m-%d", date: "$birthDate"}}
+        # $cond (not $and): only the chosen branch is evaluated, so $regexMatch never sees a non-text value
+        - case: {$cond: [{$eq: [{$type: "$birthDate"}, "string"]}, {$regexMatch: {input: "$birthDate", regex: "^\\d{4}-\\d{2}-\\d{2}"}}, false]}
+          then: {$substrCP: ["$birthDate", 0, 10]}
+      default: null
   emergencyContact:
     name: {$convert: {input: "$emergencyContact", to: string, onError: "", onNull: ""}}
     relationship: {$literal: ""}
@@ -290,15 +300,16 @@ output_fields:
   created_date: createdDate
   discharge_date: dischargeDate
   resident_id: residentId
+  date_of_birth: dateOfBirth          # one resident at a time (single_record_only)
   emergency_contact: emergencyContact
-  family_members: familyMembers       # names + relations; for ONE resident the answer also shows phone and email
+  family_members: familyMembers      # names + relations; for ONE resident the answer also shows phone and email
   family_count: familyCount
   family_relationship: familyContacts  # how the selected family member is related: one resident's answer only
   care_team: careTeam                  # assigned staff "Name (Designation)", inactive staff marked
   primary_physician: primaryPhysician  # residents.primaryPhysicianCName → that staff member
 identity_fields: [residentId, id, firstName, lastName]
 # familyContacts (phone, email per family member) never appears in a multi-resident result
-single_record_only: [emergencyContact, familyContacts]
+single_record_only: [emergencyContact, familyContacts, dateOfBirth]
 
 # 7. Identities, kept distinct (they must not be used interchangeably):
 #    record   — MongoDB `_id`: the stable identity of a stored record (references, duplicate detection).
@@ -422,6 +433,8 @@ collections:
       age: {kind: number, whole_years: true, view: age, sort: true, show: true, show_label: Age}
       last_name: {kind: sort, view: lastName, sort: true}
       resident_id: {kind: show, show: true, show_label: Resident ID}
+      date_of_birth: {kind: show, single: true, show: true, view: dateOfBirth, label: Date of Birth,
+                      show_label: Date of Birth}
       emergency_contact: {kind: show, single: true, show: true, show_label: Emergency Contact}
       # the family relation (familymembers; app/domain/relations.py): ANY member of the resident
       family_relation: {kind: value, values: data, via: family, view: familyRelations, label: Family}

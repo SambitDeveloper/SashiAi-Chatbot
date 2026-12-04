@@ -2826,7 +2826,7 @@
     "parameters": {
      "action": "clarify",
      "filters": {},
-     "message": "I couldn't work out a safe way to answer that from the resident records. Please rephrase it, for example: 'active residents in memory care admitted last month' or 'what is <resident name>'s room?'."
+     "message": "That doesn't look like a question about residents. I can help with resident counts, status, care type, facility, room, caregiver, age and admission or discharge dates."
     },
     "tokensConsumed": 740
    },
@@ -2842,7 +2842,7 @@
     "headline": "Need a bit more detail",
     "isLlmInterpreted": true,
     "needsClarification": true,
-    "summaryText": "I couldn't work out a safe way to answer that from the resident records. Please rephrase it, for example: 'active residents in memory care admitted last month' or 'what is <resident name>'s room?'."
+    "summaryText": "That doesn't look like a question about residents. I can help with resident counts, status, care type, facility, room, caregiver, age and admission or discharge dates."
    },
    "tier": "llm"
   },
@@ -20026,7 +20026,7 @@
     "parameters": {
      "action": "clarify",
      "filters": {},
-     "message": "I couldn't work out a safe way to answer that from the resident records. Please rephrase it, for example: 'active residents in memory care admitted last month' or 'what is <resident name>'s room?'."
+     "message": "That doesn't look like a question about residents. I can help with resident counts, status, care type, facility, room, caregiver, age and admission or discharge dates."
     },
     "tokensConsumed": 740
    },
@@ -20042,7 +20042,7 @@
     "headline": "Need a bit more detail",
     "isLlmInterpreted": true,
     "needsClarification": true,
-    "summaryText": "I couldn't work out a safe way to answer that from the resident records. Please rephrase it, for example: 'active residents in memory care admitted last month' or 'what is <resident name>'s room?'."
+    "summaryText": "That doesn't look like a question about residents. I can help with resident counts, status, care type, facility, room, caregiver, age and admission or discharge dates."
    },
    "tier": "llm"
   },
@@ -22890,7 +22890,7 @@
     "parameters": {
      "action": "clarify",
      "filters": {},
-     "message": "I couldn't work out a safe way to answer that from the resident records. Please rephrase it, for example: 'active residents in memory care admitted last month' or 'what is <resident name>'s room?'."
+     "message": "That doesn't look like a question about residents. I can help with resident counts, status, care type, facility, room, caregiver, age and admission or discharge dates."
     },
     "tokensConsumed": 740
    },
@@ -22906,7 +22906,7 @@
     "headline": "Need a bit more detail",
     "isLlmInterpreted": true,
     "needsClarification": true,
-    "summaryText": "I couldn't work out a safe way to answer that from the resident records. Please rephrase it, for example: 'active residents in memory care admitted last month' or 'what is <resident name>'s room?'."
+    "summaryText": "That doesn't look like a question about residents. I can help with resident counts, status, care type, facility, room, caregiver, age and admission or discharge dates."
    },
    "tier": "llm"
   },

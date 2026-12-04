@@ -13,11 +13,14 @@ import re
 import time
 from typing import Any
 
+from app.domain.staff import staff_config
 from app.engine.grounding import DateScan, check_plan, drop_display_fields
 from app.engine.messages import (
+    GATE_MESSAGE,
     OR_ACROSS_FIELDS_MESSAGE,
     clarify_message,
     compile_failure_message,
+    not_found_message,
 )
 from app.engine.resolver import resolve_plan
 from app.engine.steps import PIPELINE_LOGGER, reason_code
@@ -32,6 +35,7 @@ from app.nlu.request_ir import (
     request_ir_from_plan,
 )
 from app.schema.plan import QueryPlan
+from app.schema.registry import collections_named
 
 log = logging.getLogger(PIPELINE_LOGGER)  # the whole question pipeline logs under one name (steps.py)
 
@@ -476,8 +480,22 @@ class PlanningStages:
             and not grounding_problems
             and plan.action in ("clarify", "unsupported")
         ):
-            t.model_trace.append({"model_message_replaced": True, "action": plan.action})
-            plan = QueryPlan(action="clarify", message=compile_failure_message(t.compile_failure, t.mask, self._subject(t)))
+            off_topic = self._off_topic(t)
+            t.model_trace.append({"model_message_replaced": True, "action": plan.action, "off_topic": off_topic})
+            if t.mask.unresolved_names:
+                # the question names someone the caller cannot see: that is why nothing could be answered
+                plan = QueryPlan(action="clarify", message=not_found_message(t.mask.unresolved_names, self._subject(t)))
+            elif off_topic:
+                # not a care question at all: say what the assistant is for (never "ask without that part")
+                plan = QueryPlan(action="clarify", message=GATE_MESSAGE)
+            else:
+                failure = t.compile_failure
+                quote = (t.request_ir or {}).get("action_evidence") if isinstance(t.request_ir, dict) else None
+                if failure is None and plan.action == "unsupported" and t.tier == "llm" and isinstance(quote, str) and quote.strip():
+                    # a care question asking for something the records lack, declined without listing it: the action
+                    # quote (compiler-checked to be the user's own words) names it — "can't answer <their words>"
+                    failure = {"code": "declared_unsupported", "quotes": [quote.strip()]}
+                plan = QueryPlan(action="clarify", message=compile_failure_message(failure, t.mask, self._subject(t)))
 
         trace.record("resolve_values", "ok" if not outcome.problem else "clarify", duration_ms=t.timing["resolve_ms"],
                      problem=reason_code(outcome.problem), action=plan.action)  # fmt: skip
@@ -496,6 +514,36 @@ class PlanningStages:
         if outcome.problem:
             log.info("plan resolution: %s", outcome.problem)
         return outcome, plan, g, grounding_problems
+
+    def _off_topic(self, t: Turn) -> bool:
+        """After the model declined: is the question outside the care domain altogether (not a care question asking for
+        something the records lack)? Existing classifiers only, no question lists:
+          • care-domain evidence in the question → a care question: a named person, a reference to the previous turn,
+            a registered field phrase (attribute words), a registered collection word, an entity noun, a staff word;
+          • otherwise the topic gate's embedding verdict, when it ran: closer to its off-topic examples → off-topic
+            (the gate blocks only when CLEARLY closer; here the model's decline is the second signal);
+          • no gate and no care-domain evidence → off-topic."""
+        m = t.mask
+        # a pronoun points back only when there is an earlier turn ("will it rain" opens no conversation)
+        refers_to_earlier_turn = t.refers_back and t.previous is not None
+        if (m.placeholders or getattr(m, "persons", None) or getattr(m, "model_persons", None)
+                or getattr(m, "family", None) or refers_to_earlier_turn):  # fmt: skip
+            return False
+        text = m.text
+        if any(attr is not None for attr, _, _ in self.projection_detector.attributed_spans(text)):
+            return False
+        if collections_named(text):
+            return False
+        words = set(re.findall(r"[a-z]+", text.lower()))
+        if words & self.reference_resolver.entity_nouns:
+            return False
+        cfg = staff_config()
+        if cfg is not None and cfg.cue_in(text):
+            return False
+        verdict = t.topic
+        if verdict is not None:
+            return verdict.off_topic_score > verdict.resident_score
+        return True
 
     def _count_call(self, calls: ModelCalls, error: str | None) -> None:
         calls.record(error)

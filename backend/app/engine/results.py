@@ -165,7 +165,8 @@ class ResultShaping:
         return result
 
     def _reference_unresolved(
-        self, query_id: str, question: str, trace, message: str, options: list[dict[str, str]]
+        self, query_id: str, question: str, trace, message: str, options: list[dict[str, str]],
+        reason: str = "back_reference",
     ) -> dict[str, Any]:
         """A back-reference ("her", "that resident") the stored conversation cannot settle: several fit, none fits, or
         memory is unavailable. The user is asked who they mean; nothing ran (no model call, no data read)."""
@@ -174,7 +175,7 @@ class ResultShaping:
         plan = QueryPlan(action="clarify", message=message)
         response = {"headline": "Who do you mean?", "summaryText": message, "count": 0, "needsClarification": True,
                     **({"clarificationOptions": options} if options else {})}  # fmt: skip
-        trace.finish("clarified", tier="direct", model_calls=0, reason="back_reference")
+        trace.finish("clarified", tier="direct", model_calls=0, reason=reason)
         latency = round((time.perf_counter() - trace.started) * 1000)
         return self._result(query_id, question, plan, 0, 0, response, "direct", ModelUsage(), latency,
                             validation_result="not_run", subject="person")  # fmt: skip

@@ -11,7 +11,14 @@ from app.domain import text_match
 from app.domain.relations import FAMILY_VIEW_FIELDS
 from app.domain.staff import STAFF_RESIDENT_FIELDS
 from app.schema.plan import Filters, GroupField, Sort
-from app.schema.registry import collection_of, identity_fields, is_missing, list_fields, registry_fields
+from app.schema.registry import (
+    collection_of,
+    identity_fields,
+    is_missing,
+    list_fields,
+    registry_fields,
+    single_record_only,
+)
 
 if TYPE_CHECKING:
     from app.schema.registry import CollectionSpec
@@ -240,6 +247,8 @@ def list_view(record: Resident) -> Resident:
     """Bulk results never include emergency contact details; those are only returned for one resident."""
     out = dict(record)
     out["emergencyContact"] = {"name": "", "relationship": "", "phone": ""}
+    for key in single_record_only() - {"emergencyContact"}:  # every one-resident-only field (date of birth, ...)
+        out.pop(key, None)
     for key in FAMILY_VIEW_FIELDS:  # family details only when asked for (projection) or for one resident
         if key != "familyCount":  # the number of family members is not personal data (shown when it was joined)
             out.pop(key, None)

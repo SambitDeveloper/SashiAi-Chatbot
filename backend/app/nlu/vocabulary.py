@@ -156,6 +156,9 @@ class MaskResult:
     # person_N of the PREVIOUS turn (conversation memory), for a follow-up whose model plan reuses them: used to resolve
     # values only, never required to appear in this question's plan
     inherited_persons: dict[str, dict[str, list]] = field(default_factory=dict)
+    # names the user typed that match NO ONE the caller can see ("chirag mankani": "chirag" is a known name word, the
+    # whole name is nobody's — misspelled, deleted, another facility): the user is told, never a namesake guessed
+    unresolved_names: list[str] = field(default_factory=list)
 
     def renumber_model_persons(self, after: int) -> None:
         """Number this question's model-only person_N after `after` (the previous turn's), so a follow-up never has
@@ -264,6 +267,11 @@ class EntityIndex:
         self.staff_designations = sorted({str(r.get("designation")).strip() for r in getattr(vocab, "staff", []) or []
                                           if isinstance(r.get("designation"), str) and r.get("designation").strip()})  # fmt: skip
         self._rooms = {re.sub(r"[^a-z0-9]", "", r.lower()): r for r in vocab.rooms if not is_missing(r, "roomNumber")}
+        # every word of a known person's name (residents, staff, caregivers, family): an unmatched name typed around
+        # one of them is a person the caller cannot see (MaskResult.unresolved_names)
+        self._person_names: list[frozenset[str]] = [frozenset((*r.first, *r.last)) for r in self._residents]
+        self._person_names += [frozenset(c.tokens) for c in (*self._staff, *self._caregivers, *self._family)]
+        self._person_words = set().union(*self._person_names) if self._person_names else set()
 
     # ------------------------------------------------------------------ masking
     def mask(self, question: str, family: bool = False) -> MaskResult:
@@ -273,6 +281,7 @@ class EntityIndex:
         if not (family and self._family):
             result = self._mask_residents(question)
             self._mask_people_for_model(result)
+            self._note_unresolved_names(result)
             return result
         # A family member's FULL name ("Margaret Vance") is not a resident's surname ("Vance" → Eleanor Vance): it is
         # kept away from the resident matching, unless the same words are a resident's full name (then the resident
@@ -280,7 +289,33 @@ class EntityIndex:
         result = self._mask_residents(question, protected=self._family_full_spans(question))
         self._mask_family(question, result)
         self._mask_people_for_model(result)
+        self._note_unresolved_names(result)
         return result
+
+    def _note_unresolved_names(self, result: MaskResult) -> None:
+        """A name typed around a known person-name word that nobody has (any case): left unmasked by every matcher
+        above, it is recorded so the user hears "couldn't find" instead of an answer about someone else. Only what the
+        user typed is kept, never a candidate."""
+        text = result.for_model
+        tokens = [(m.group(0), m.start(), m.end()) for m in _TOKEN_RE.finditer(text)]
+        seen: set[int] = set()
+        for j, (tok, _start, _end) in enumerate(tokens):
+            if j in seen or text[tokens[j][2] : tokens[j][2] + 1] == "_":  # a placeholder: resolved
+                continue
+            n = _norm(tok)
+            if len(n) < 3 or n not in self._person_words or n in _app_words():
+                continue
+            around = self._adjacent_name_words(text, tokens, j)
+            if not around:
+                continue  # one known word alone ("vance" in lowercase) is not evidence of a different person
+            idx = sorted({j, *(k for k, _ in around)})
+            seen.update(idx)
+            typed = {n, *(w for _, w in around)}
+            if any(typed <= person for person in self._person_names):
+                continue  # one known person's name (e.g. a caregiver's, which stays as text): resolved elsewhere
+            name = text[tokens[idx[0]][1] : tokens[idx[-1]][2]]
+            name = re.sub(r"(?:'s|’s|\.)$", "", name, flags=re.I)
+            result.unresolved_names.append(name)
 
     def _mask_people_for_model(self, result: MaskResult) -> None:
         """Names still in the masked text that belong to known people → person_N, in `model_text` only.
@@ -336,9 +371,13 @@ class EntityIndex:
                 titled = prev in _TITLE_WORDS or prev in _STAFF_TITLES or (cfg is not None and cfg.cue_in(prev) is not None)
                 if n in _app_words() or not (possessive or prev in _NAME_SLOT_BEFORE or titled):
                     continue
-            staff = [c.value for c in self._staff if n in c.tokens] if len(n) >= 3 else []
+            # the rest of the name typed around this word must belong to the same person ("Chirag Mankani" is not
+            # staff member Chirag Patel, nor any resident called Chirag)
+            around = [w for _, w in self._adjacent_name_words(text, tokens, j)]
+            staff = ([c.value for c in self._staff if n in c.tokens and all(w in c.tokens for w in around)]
+                     if len(n) >= 3 else [])  # fmt: skip
             if staff:
-                found.append((start, end, self._candidates([n], staff)))
+                found.append((start, end, self._candidates([n, *around], staff)))
         # a resident placeholder from ONE word that is also a staff member's name ("Who is Jane?": resident Jane Austen
         # or staff member Jane Okafor) is a person_N for the model too; the deterministic stages keep resident_N
         for key, original in result.originals.items():
@@ -442,6 +481,10 @@ class EntityIndex:
                 if ids:
                     spans.append((tokens[i][1], tokens[i + size - 1][2], ids))
                     used.update(idx)
+                elif self._staff_full_name(words):
+                    # a staff member's full name ("Chirag Mankani") is never split into a resident's partial name
+                    # ("Chirag"); the staff masking below decides who it is
+                    used.update(idx)
 
         # Single capitalised tokens that exactly equal a resident first/last name ("Tell me about Roosevelt").
         for j, (tok, start, end) in enumerate(tokens):
@@ -452,8 +495,20 @@ class EntityIndex:
                 continue
             # Whole surname or first name only: "May" must not match "May-Alcott" ("May I see ...").
             ids = [r.resident_id for r in self._residents if n == "".join(r.last) or n == "".join(r.first)]
-            if ids:
-                spans.append((start, end, ids))
+            if not ids:
+                continue
+            # The rest of the name the user typed around this word ("Chirag Mankani", "eleanor SMITH"): a resident is
+            # meant only when every one of those words is part of that resident's name; otherwise the user named a
+            # different person, and no resident is guessed from one shared word.
+            around = self._adjacent_name_words(question, tokens, j)
+            if around:
+                ids = [rid for rid in ids if all(w in self._by_id[rid].first + self._by_id[rid].last for _, w in around)]
+                if not ids:
+                    continue
+                start = min(start, *(tokens[k][1] for k, _ in around))
+                end = max(end, *(tokens[k][2] for k, _ in around))
+                used.update(k for k, _ in around)
+            spans.append((start, end, ids))
 
         # A single-letter initial right after a recognised name ("Jone Aarya J", "Aarya J.") is part of that name
         # when it is the first letter of one of that resident's names; otherwise it is left alone.
@@ -484,6 +539,49 @@ class EntityIndex:
     def _family_view(self, m: _IndexedFamily) -> dict:
         return {"id": m.member_id, "residentId": m.resident_id, "facilityId": m.facility_id, "name": m.name,
                 "rel": m.rel, "relation": m.relation}  # fmt: skip
+
+    def _staff_full_name(self, words: list[str]) -> bool:
+        """These words are a staff member's full name (staff directory), typo tolerant like resident names."""
+        concat = "".join(words)
+        return any(len(c.tokens) > 1 and self._window_is_name(words, c.tokens)
+                   and fuzz.ratio(concat, c.person) >= FULL_NAME_THRESHOLD for c in self._staff)  # fmt: skip
+
+    @staticmethod
+    def _adjacent_name_words(text: str, tokens: list[tuple[str, int, int]], j: int) -> list[tuple[int, str]]:
+        """The other words of the name the user typed around tokens[j], as (token index, normalised word), in any case
+        ("Chirag Mankani", "chirag mankani", "CHIRAG Mankani"). Walks outwards over tokens joined by spaces only and
+        stops at punctuation or a placeholder, after a possessive ("Vance's room") or a sentence-ending full stop, and
+        at the first word that is not a name word: the assistant's own wording ("is", "show", "active", "room"), a
+        title, a staff or family word, or an initial."""
+        cfg = None
+        try:
+            from app.domain.staff import staff_config  # local: the data layer imports this module
+
+            cfg = staff_config()
+        except Exception:  # noqa: BLE001 — no staff configuration: role words are simply not known
+            cfg = None
+
+        def name_word(w: str) -> bool:
+            return (len(w) >= 2 and w not in _app_words() and w not in _TITLE_WORDS and w not in _STAFF_TITLES
+                    and not _has_family_word([w]) and not (cfg is not None and cfg.cue_in(w)))  # fmt: skip
+
+        def ends_name(tok: str) -> bool:  # a possessive or a full stop closes the name ("Vance's", "Mankani.")
+            t = tok.replace("’", "'").lower()
+            return t.endswith("'s") or (t.endswith(".") and len(_norm(t)) > 1)
+
+        out: list[tuple[int, str]] = []
+        for step in (1, -1):
+            k = j
+            while 0 <= k + step < len(tokens):
+                left, right = (tokens[k], tokens[k + step]) if step == 1 else (tokens[k + step], tokens[k])
+                if ends_name(left[0]) or text[left[2] : right[1]].strip():
+                    break  # the name ended, or punctuation / a placeholder's "_1" sits in between
+                w = _norm(tokens[k + step][0])
+                if not name_word(w):
+                    break
+                out.append((k + step, w))
+                k += step
+        return out
 
     def _staff_for(self, words: list[str]) -> list[str]:
         concat = "".join(words)

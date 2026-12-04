@@ -50,7 +50,7 @@ from app.domain.staff import staff_config
 from app.engine.executor import execute
 from app.engine.fast_answers import FastAnswers
 from app.engine.grounding import out_of_scope_terms, scan_question
-from app.engine.messages import NOT_SUPPORTED_MESSAGE
+from app.engine.messages import NOT_SUPPORTED_MESSAGE, not_found_message
 from app.engine.model_input import ModelInput
 from app.engine.phraser import ResponsePhraser
 from app.engine.planning import PlanningStages
@@ -419,6 +419,13 @@ class QueryService(PlanningStages, ModelInput, FastAnswers, ResultShaping):
             return self._access_denied(t, denied)
 
     async def _handle_authorized(self, t: "Turn") -> dict[str, Any]:
+        m = t.mask
+        if m.unresolved_names and not (m.placeholders or m.persons or m.model_persons or m.family):
+            # the question names someone the caller cannot see, and nobody else: say so (no model call, no data read)
+            # instead of letting any later stage answer about a namesake
+            return self._reference_unresolved(t.query_id, t.question, t.trace,
+                                              not_found_message(m.unresolved_names, self._subject(t)), [],
+                                              reason="unknown_person")  # fmt: skip
         stopped = await self._answer_person(t)  # "Who is Jone?": the people we know, no model (logged as 09 fast path)
         if stopped is not None:
             return stopped
@@ -497,6 +504,7 @@ class QueryService(PlanningStages, ModelInput, FastAnswers, ResultShaping):
         if self.gate and not t.mask.placeholders and not _RESIDENT_ID.search(t.question):
             trace.start("topic_check")
             verdict = await asyncio.to_thread(self.gate.check, t.question)
+            t.topic = verdict  # kept: if the model later declines, it tells a care question from an off-topic one
             trace.record("topic_check", "blocked" if verdict.blocked else "passed", method="embedding (bge-small)",
                          resident_score=round(verdict.resident_score, 3), off_topic_score=round(verdict.off_topic_score, 3))  # fmt: skip
             if verdict.blocked:

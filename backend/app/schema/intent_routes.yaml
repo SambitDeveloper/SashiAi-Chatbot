@@ -217,6 +217,7 @@ direct:
     discharge_date: [discharged, discharge, discharge date]
     created_date: [registered, registration, created]
     emergency_contact: [emergency contact, emergency, next of kin]
+    date_of_birth: [date of birth, birth date, birthdate, dob, birthday]
     status: [status]
     care_type: [care type, care level, level of care, category, care category, type of care]
     age: [age, how old]

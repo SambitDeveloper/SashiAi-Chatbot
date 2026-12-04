@@ -36,6 +36,14 @@ DECLINED_MESSAGES = {
 }
 
 
+def not_found_message(names: list[str], subject: str = "resident") -> str:
+    """A name the user typed matches no one they can see (misspelled, deleted, another facility). Quotes only the user's
+    own words, never a candidate with a similar name."""
+    who = {"staff": "staff member", "family": "family member"}.get(subject, subject)
+    quoted = " or ".join(f'"{n}"' for n in dict.fromkeys(names[:2]))
+    return f"I couldn't find a {who} named {quoted}. Please check the spelling or use their full name."
+
+
 def clarify_message(g) -> str:
     if g.blocking:  # say exactly what cannot be done; a rephrase of the same thing would not help
         return "I can't answer that as asked: " + "; ".join(g.blocking) + "."
